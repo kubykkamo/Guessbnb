@@ -3,7 +3,7 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-
+from src.game.bus import InProcessBus
 from src.repositories import listing_repository
 from src.repositories.db import connect
 
@@ -13,7 +13,7 @@ from src.repositories.db import connect
 async def lifespan(app: FastAPI):
     
     app.state.conn = await connect() #db connection
-   
+    app.state.bus = InProcessBus()
     app.state.rooms = {}
     app.state.seqs = {}      # room_code -> last event number (#L94); see api/ws.py _next_seq
     try:

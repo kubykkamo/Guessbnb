@@ -3,6 +3,7 @@ __pycache__/
 data/
 photos/
 .env
+.vscode/
 .claude/
 *.py[cod]
 tools/

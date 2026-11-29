@@ -1,28 +1,34 @@
-"""The /ws endpoint. F2 step 2 — create_room and join_room, one client only.
+"""The /ws endpoint. F2 step 3 — a connection is two tasks, events arrive through a bus.
 
-The endpoint's whole judgement is: which socket did this frame arrive on, and which
-socket does the answer belong to. No game logic here — legality is Room.handle()'s
-(#L24) — and no DB and no clock arithmetic either. What does live here: the socket, the
-read loop, the routing, and the outbound snapshot.
+The endpoint's whole judgement is: which socket did this frame arrive on, and which sockets
+does the answer belong to. No game logic here — legality is Room.handle()'s (#L24) — and no
+DB and no clock arithmetic either. What does live here: the socket, the two tasks, the
+routing, and the outbound snapshot.
 
-Two deliberate absences, both owed to a later step rather than missed:
-  * no fan-out. Every reply goes back to the socket that asked, so two tabs on one code
-    do NOT see each other. That is step 2 passing, not failing — step 3 adds bus.py.
-  * no RoomSupervisor, which #L166 promised on app.state back in F0. For a lobby a plain
-    dict plus explicit close_room is enough; idle cleanup is F4 (trap #4).
+Still absent, each owed to a step that is named rather than guessed at:
+  * disconnect handling. When a client vanishes, read() raises and the write task stays
+    parked on queue.get() — gather does not cancel its siblings — so bus.unregister is never
+    called. Step 5 owns this, together with connected=False and player_left (#L73).
+  * lobby_updated and the room's own command queue (#L48) — step 4.
+  * close codes 4003 / 4004 (#L129) — step 5.
+  * RoomSupervisor, promised on app.state by #L166 and never built; idle cleanup is F4.
+  * fan-out is PROCESS-WIDE, not room-scoped, and so is the newcomer's own player_joined.
+    Both are deferred on purpose for step 3, whose check needs exactly one room: see
+    devlog 2026-11-29-03. The change when it is made is register(room_code, ...) plus an
+    `if pid != me.player_id`, and nothing else.
 """
 
+import asyncio
 import secrets
 import time
 import uuid
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-
 from src.config import CODE_ALPHABET, ROOM_CODE_LENGTH
 from src.game.protocol import (
     CmdCreateRoom, CmdJoinRoom,
-    EvtError, EvtRoomJoined, ErrorPayload, RoomJoinedPayload, YouPayload,
-    decode_command, encode,
+    EvtError, EvtPlayerJoined, EvtRoomJoined, ErrorPayload, PlayerPayload,
+    RoomJoinedPayload, YouPayload, decode_command, encode,
 )
 from src.game.state import Phase, Player, Room
 
@@ -54,6 +60,7 @@ def _new_code(rooms: dict) -> str | None:
     for _ in range(_CODE_RETRIES):
         code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(ROOM_CODE_LENGTH))
         if code not in rooms:
+            print(code)
             return code
     return None
 
@@ -97,9 +104,12 @@ def _next_seq(app, code: str) -> int:
     """The room's monotonic event number (#L94).
 
     Nothing reads it until resume in F4, whose acceptance is "0 duplicate seq, 0 gaps"
-    (#L214) — cheap only if the counter exists from the first event (trap #2). Kept beside
-    the room instead of on the Room dataclass, because state.py is F1's finished file and
-    F2 does not claim it; moves into bus.py with the fan-out in step 3.
+    (#L214) — cheap only if the counter exists from the first event (trap #2).
+
+    It sits on app.state.seqs and not in the bus, even though the bus is where step 3 said it
+    would go: the registry is still flat (see bus.py's KNOWN LIMIT), so moving a per-room
+    counter into a process-wide object would be the wrong half of the move. Both travel
+    together when registration becomes room-scoped.
     """
     seq = app.state.seqs.get(code, 0) + 1
     app.state.seqs[code] = seq
@@ -123,9 +133,108 @@ def _joined(app, room: Room, me: Player) -> EvtRoomJoined:
     )
 
 
+def _player_joined(app, room: Room, me: Player) -> EvtPlayerJoined:
+    """player_joined — what the room learns when someone is seated (#L123).
+
+    The event step 3 exists to deliver. Stamped from the same room counter as room_joined,
+    because #L94 counts events per room and F4's acceptance is "0 duplicate seq, 0 gaps"
+    (#L214): an event that skips the counter is a gap, so minting happens here and never at
+    the call site. PlayerPayload is shared with player_left and player_reconnected, so step
+    5 builds this shape again and F4's a third time.
+    """
+    return EvtPlayerJoined(
+        seq=_next_seq(app, room.room_code),
+        data=PlayerPayload(player_id=me.player_id, display_name=me.display_name),
+    )
+
+
 def _refuse(code: str, message: str) -> EvtError:
     """seq 0 means "not a room event" — protocol.py's own note on EvtError.seq."""
     return EvtError(data=ErrorPayload(code=code, message=message))
+
+
+# --- the two tasks of one connection -------------------------------------------------
+
+async def write(ws: WebSocket, connection: dict) -> None:
+    """The connection's second task: empty this connection's queue, forever.
+
+    Its own task because one loop cannot read and wait at the same time — the idea this step
+    is built around. encode() happens here and not in the bus, so a queue always holds wire
+    models and never strings; step 4's room loop will then be able to emit without ever
+    learning that sockets exist.
+    """
+    queue: asyncio.Queue = connection["queue"]
+    while True:
+        await ws.send_text(encode(await queue.get()))
+
+
+async def read(ws: WebSocket, connection: dict) -> None:
+    """The connection's first task: receive, route, hand whatever comes back to the queue.
+
+    No branch calls ws.send_text any more — every one of them ends in a put, which is the
+    visible half of splitting a connection in two.
+    """
+    room: Room | None = None
+    me: Player | None = None
+    q = connection["queue"]                       # this socket's own mailbox
+
+    while True:
+        raw = await ws.receive_text()
+        print("<<", raw)                          # socket bugs are ordering bugs
+
+        match decode_command(raw):
+
+            # too broken to route. Answer and stay open — decode never raises.
+            case EvtError() as evt:
+                q.put_nowait(evt)
+
+            case CmdCreateRoom(data=d):
+                if room is not None:
+                    q.put_nowait(_refuse("ALREADY_SEATED", "this socket already holds a seat"))
+                elif (code := _new_code(ws.app.state.rooms)) is None:
+                    q.put_nowait(_refuse("CODE_UNAVAILABLE", "no free code after retries"))
+                else:
+                    room = Room(room_code=code, clock=_SystemClock())
+                    ws.app.state.rooms[code] = room          # the registry, not the DB
+                    me = _seat(room, d.display_name, host=True)
+                    # registered BEFORE the first put: a queue registered after the first
+                    # send is not listening yet and misses its own room_joined.
+                    ws.app.state.bus.register(me.player_id, q)
+                    connection["player_id"] = me.player_id
+                    q.put_nowait(_joined(ws.app, room, me))
+                    ws.app.state.bus.broadcast(_player_joined(ws.app, room, me))
+
+            case CmdJoinRoom(data=d):
+                # code looked up exactly as typed — no strip, no case-folding. Decided
+                # and left open on 28 Nov, see devlog 2026-11-28-01.
+                if room is not None:
+                    q.put_nowait(_refuse("ALREADY_SEATED", "this socket already holds a seat"))
+                elif (target := ws.app.state.rooms.get(d.code)) is None:
+                    q.put_nowait(_refuse("NO_ROOM", f"no room {d.code}"))
+                elif target.phase is not Phase.LOBBY:        # #L100: anyone, phase == LOBBY
+                    # Step 5 turns this branch into close(code=4003) — accept, then hang up
+                    # with a reason, which is the only way to say why. Until close codes
+                    # exist it answers as the state guard that it is.
+                    q.put_nowait(_refuse(
+                        "INVALID_STATE", f"{target.phase.value}: needs LOBBY"))
+                else:
+                    room = target
+                    me = _seat(room, d.display_name)
+                    ws.app.state.bus.register(me.player_id, q)
+                    connection["player_id"] = me.player_id
+                    q.put_nowait(_joined(ws.app, room, me))
+                    # fan-out: the other tab learns about this seat unasked, which is
+                    # acceptance bullet 1. Unfiltered on purpose this step — the newcomer
+                    # receives its own player_joined, and a second room would too. Both go
+                    # with room-scoped registration; see the module docstring, devlog -03.
+                    ws.app.state.bus.broadcast(_player_joined(ws.app, room, me))
+
+            # Everything else is a later step's new idea, and is told so rather than going
+            # quietly: set_settings lands in step 4, leave_room and close_room in step 5,
+            # the game commands in F3.
+            case _ as later:
+                q.put_nowait(_refuse(
+                    "NOT_YET", f"{type(later).__name__} is wired in a later step"))
 
 
 # --- the endpoint --------------------------------------------------------------------
@@ -134,65 +243,21 @@ def _refuse(code: str, message: str) -> EvtError:
 async def ws_endpoint(ws: WebSocket) -> None:
     await ws.accept()
 
-    # The socket IS the session. These two locals are the only place a connection knows
-    # who it is — nothing sent back by the client, so nothing to forge. `me` is the whole
-    # Player, not just the id: the reply needs role and display_name from the same object.
-    room: Room | None = None
-    me: Player | None = None
+    # The socket IS the session: this dict is the only place a connection knows who it is,
+    # and none of it arrived from the client, so none of it can be forged. The queue is built
+    # here, before either task starts, because a task that registered after its first send
+    # would miss its own room_joined.
+    connection = {"queue": asyncio.Queue(), "player_id": None}
 
     try:
-        while True:
-            raw = await ws.receive_text()
-            print("<<", raw)                             # socket bugs are ordering bugs
-
-            match decode_command(raw):
-
-                # too broken to route. Answer and stay open — decode never raises.
-                case EvtError() as evt:
-                    await ws.send_text(encode(evt))
-
-                case CmdCreateRoom(data=d):
-                    if room is not None:
-                        await ws.send_text(encode(
-                            _refuse("ALREADY_SEATED", "this socket already holds a seat")))
-                    elif (code := _new_code(ws.app.state.rooms)) is None:
-                        await ws.send_text(encode(
-                            _refuse("CODE_UNAVAILABLE", "no free code after retries")))
-                    else:
-                        room = Room(room_code=code, clock=_SystemClock())
-                        ws.app.state.rooms[code] = room          # the registry, not the DB
-                        me = _seat(room, d.display_name, host=True)
-                        await ws.send_text(encode(_joined(ws.app, room, me)))
-
-                case CmdJoinRoom(data=d):
-                    # code looked up exactly as typed — no strip, no case-folding. Decided
-                    # and left open on 28 Nov, see devlog 2026-11-28-01.
-                    if room is not None:
-                        await ws.send_text(encode(
-                            _refuse("ALREADY_SEATED", "this socket already holds a seat")))
-                    elif (target := ws.app.state.rooms.get(d.code)) is None:
-                        await ws.send_text(encode(
-                            _refuse("NO_ROOM", f"no room {d.code}")))
-                    elif target.phase is not Phase.LOBBY:        # #L100: anyone, phase == LOBBY
-                        # Step 5 turns this branch into close(code=4003) — accept, then
-                        # hang up with a reason, which is the only way to say why. Until
-                        # close codes exist it answers as the state guard that it is.
-                        await ws.send_text(encode(_refuse(
-                            "INVALID_STATE", f"{target.phase.value}: needs LOBBY")))
-                    else:
-                        room = target
-                        me = _seat(room, d.display_name)
-                        await ws.send_text(encode(_joined(ws.app, room, me)))
-
-                # Everything else is a later step's new idea, and is told so rather than
-                # going quietly: set_settings lands in step 4, leave_room and close_room
-                # in step 5, the game commands in F3.
-                case _ as later:
-                    await ws.send_text(encode(_refuse(
-                        "NOT_YET", f"{type(later).__name__} is wired in a later step")))
+        # The one gather the roadmap allows (#L48): the two halves of ONE connection, never
+        # a gather across game logic.
+        await asyncio.gather(read(ws, connection), write(ws, connection))
 
     except WebSocketDisconnect:
-        # Step 5's job, deliberately not done here: mark connected=False, keep the player
-        # in the roster (#L73), broadcast player_left. Today the seat simply stays
-        # "connected" forever, which is precisely why step 5 exists.
-        print("[ws] socket gone, seat", me.player_id if me else "-")
+        # Step 5's job, deliberately not done here: unregister this queue, mark
+        # connected=False, keep the player in the roster (#L73), broadcast player_left. Worth
+        # knowing before then — gather does NOT cancel write(), so at this moment the write
+        # task is still parked on queue.get() holding a dead socket. unregister alone is
+        # therefore not enough, and step 5 wants the sibling cancel as well.
+        print("[ws] socket gone, seat", connection["player_id"] or "-")
