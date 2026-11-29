@@ -7,7 +7,7 @@ from typing import Protocol
 from src.config import REVEAL_SECONDS, ROUND_SECONDS
 from src.game.scoring import error_pct, points
 
-
+rooms = []
 
 class Phase(Enum):
     LOBBY = "LOBBY"

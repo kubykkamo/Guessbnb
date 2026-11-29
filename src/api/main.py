@@ -15,6 +15,7 @@ async def lifespan(app: FastAPI):
     app.state.conn = await connect() #db connection
    
     app.state.rooms = {}
+    app.state.seqs = {}      # room_code -> last event number (#L94); see api/ws.py _next_seq
     try:
         yield
     finally:
