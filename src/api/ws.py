@@ -15,22 +15,26 @@ Still absent, each owed to a step that is named rather than guessed at:
   * fan-out is PROCESS-WIDE, not room-scoped, and so is the newcomer's own player_joined.
     Both are deferred on purpose for step 3, whose check needs exactly one room: see
     devlog 2026-11-29-03. The change when it is made is register(room_code, ...) plus an
-    `if pid != me.player_id`, and nothing else.
+    `if pid != me.player_id`, and nothing else.git
 """
 
 import asyncio
 import secrets
 import time
 import uuid
+import traceback
+
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from src.game.bus import InProcessBus
 from src.config import CODE_ALPHABET, ROOM_CODE_LENGTH
 from src.game.protocol import (
-    CmdCreateRoom, CmdJoinRoom,
-    EvtError, EvtPlayerJoined, EvtRoomJoined, ErrorPayload, PlayerPayload,
+    CmdCreateRoom, CmdJoinRoom, CmdSetSettings,
+    EvtError, EvtPlayerJoined, EvtRoomJoined, 
+    ErrorPayload, PlayerPayload, EvtLobbyUpdated, LobbyUpdatedPayload,
     RoomJoinedPayload, YouPayload, decode_command, encode,
 )
-from src.game.state import Phase, Player, Room
+from src.game.state import Phase, Player, Room, SetSettings, LobbyUpdated, Error
 
 router = APIRouter()
 
@@ -78,6 +82,12 @@ def _seat(room: Room, display_name: str, *, host: bool = False) -> Player:
     return player
 
 
+def _player_dict(p) -> dict:
+    return {"player_id": p.player_id, "display_name": p.display_name,
+                 "is_host": p.is_host, "connected": p.connected, "score": p.score}
+                
+
+
 def _snapshot(room: Room) -> dict:
     """What a client is allowed to see, built field by field. Never vars(room) (#L227).
 
@@ -93,9 +103,7 @@ def _snapshot(room: Room) -> dict:
         "city": room.city,
         "rounds": room.rounds_total,
         "players": [
-            {"player_id": p.player_id, "display_name": p.display_name,
-             "is_host": p.is_host, "connected": p.connected, "score": p.score}
-            for p in room.players.values()
+            _player_dict(p) for p in room.players.values()
         ],
     }
 
@@ -152,6 +160,17 @@ def _refuse(code: str, message: str) -> EvtError:
     """seq 0 means "not a room event" — protocol.py's own note on EvtError.seq."""
     return EvtError(data=ErrorPayload(code=code, message=message))
 
+def _wire(app, room, event):            # state.py event -> wire model, the #L24 mapping
+    match event:
+        case LobbyUpdated(players=ps, settings=s):
+            return EvtLobbyUpdated(seq=_next_seq(app, room.room_code),
+                                   data=LobbyUpdatedPayload(
+                                       players=[_player_dict(p) for p in ps], settings=s))
+        case Error(code=c, message=m):
+            return EvtError(data=ErrorPayload(code=c, message=m))
+        case _ as unknown:
+            print(f"[ws] unmapped event: {type(unknown).__name__}")
+            return None
 
 # --- the two tasks of one connection -------------------------------------------------
 
@@ -200,6 +219,9 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     # registered BEFORE the first put: a queue registered after the first
                     # send is not listening yet and misses its own room_joined.
                     ws.app.state.bus.register(me.player_id, q)
+                    ws.app.state.room_queues[code] = asyncio.Queue()
+                    ws.app.state.room_tasks[code] = asyncio.create_task(
+                        room_loop(ws.app, room, ws.app.state.room_queues[code]))
                     connection["player_id"] = me.player_id
                     q.put_nowait(_joined(ws.app, room, me))
                     ws.app.state.bus.broadcast(_player_joined(ws.app, room, me))
@@ -228,7 +250,14 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     # receives its own player_joined, and a second room would too. Both go
                     # with room-scoped registration; see the module docstring, devlog -03.
                     ws.app.state.bus.broadcast(_player_joined(ws.app, room, me))
-
+            
+            case CmdSetSettings(data=d):
+                if room is None:
+                    q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
+                else:
+                    ws.app.state.room_queues[room.room_code].put_nowait(SetSettings(player_id=me.player_id,
+                    city=d.city, rounds=d.rounds))
+                                                                                                                               
             # Everything else is a later step's new idea, and is told so rather than going
             # quietly: set_settings lands in step 4, leave_room and close_room in step 5,
             # the game commands in F3.
@@ -236,6 +265,24 @@ async def read(ws: WebSocket, connection: dict) -> None:
                 q.put_nowait(_refuse(
                     "NOT_YET", f"{type(later).__name__} is wired in a later step"))
 
+
+async def room_loop(app, room: Room, queue: asyncio.Queue) -> None:
+    while True:
+        cmd = await queue.get()
+        try:
+            events = await room.handle(cmd)
+            for evt in events:
+                wire_evt = _wire(app, room, evt)
+                if wire_evt is None:
+                    continue
+                if isinstance(wire_evt, EvtError):
+                    app.state.bus.send(cmd.player_id, wire_evt)
+                else:
+                    app.state.bus.broadcast(wire_evt)
+        except Exception:
+            traceback.print_exc()
+            
+                    
 
 # --- the endpoint --------------------------------------------------------------------
 

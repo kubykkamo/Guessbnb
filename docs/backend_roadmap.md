@@ -1,6 +1,6 @@
 # Guessbnb — Backend Roadmap
 
-The journey from the current state (data layer + ETL only) to a running event-driven WebSocket backend. The phases are sequential, and each ends with something runnable and demonstrable.
+The journey from the current state (data layer + ETL only) to a running event-driven WebSocket backend. The phases are sequential, and each ends with something runnable and demonstrable. **Scope revised 2026-11-29 against `Guessbnb.docx` — see the *Scope cuts* section at the end of this file. Removals are annotated where they stand instead of being deleted, and nothing was inserted above that section, because this file is cited by line number from `src/game/protocol.py`, `src/api/ws.py`, `docs/f2_steps.md` and the devlog.**
 
 Context: requirements in `Guessbnb.docx`, architecture in `Component.drawio` and `Sequential.drawio` (both diagrams have the raw Mermaid source embedded in the `mermaidData` attribute), alongside `UseCase.drawio` for roles and `Informational.drawio` for screens.
 
@@ -72,9 +72,9 @@ The second fail-safe is `round_token`: each `round_started` gets a token, carrie
 | Guess for an already finished round | `error: STALE_ROUND`, state doesn't change. |
 | Disconnect mid-round | `PeerLeft` marks `connected=False` and **leaves the player in the roster** — score and previous guesses remain. The round only waits for connected players. Cleanup happens after a grace period or game end. |
 | Reconnect | `resume {player_id, last_seq}` → replay from a circular buffer of the last ~200 events. If they slipped out, a full `room_state` snapshot is sent. |
-| Empty room leaking forever | `RoomSupervisor` kills actors without players after a TTL and on `close_room`. |
+| Empty room leaking forever | `RoomSupervisor` kills actors without players after a TTL and on `close_room`. **Owned by F4** — it was promised on `app.state` back in F0 and never landed; F6 also needs it, because `SIGTERM` has to reach every room. |
 | Double `start_game` | Transition is state-conditional → `error: INVALID_STATE`. |
-| Host leaves mid-game | Host status transfers to the oldest connected player, the game doesn't end. |
+| Host leaves mid-game | **CUT 2026-11-29 — host transfer is not in `Guessbnb.docx`.** What the document does require is only that a disconnect must not freeze the room, and that already holds: `_waiting()` waits on connected players, and `REVEALING` closes itself on the timer (#L90) so no host is needed to advance. A hostless room answers `NOT_HOST` to host commands and plays on. |
 
 ### Room states
 
@@ -101,7 +101,7 @@ Envelope: `{"t": "<type>", "seq": <int>, "data": {...}}`. Pydantic discriminated
 | `join_room` | `{code, display_name, token?}` | anyone, `phase == LOBBY` |
 | `resume` | `{player_id, token, last_seq}` | player already seated |
 | `set_settings` | `{city, rounds}` | host, `LOBBY` |
-| `start_game` | `{}` | host, `LOBBY` |
+| `start_game` | `{}` | host, `LOBBY` — **and `restart_game` is missing from this table ever since it was written:** host, `GAME_OVER` → `LOBBY` with the same players, mandated by `Guessbnb.docx` ("spustit hru znovu"), lands in F5. Called three names in three places, which is why it kept getting lost. |
 | `submit_guess` | `{round, price}` | player, `ROUND_OPEN`, `round == round_token` |
 | `next_round` | `{}` | host, `REVEALING` |
 | `leave_room` | `{}` | player, any state |
@@ -152,7 +152,7 @@ Symmetry is intentional: overvaluing by 30% costs the same as undervaluing by 30
 
 ## What is missing in the current code
 
-1. **`price` is a secret.** `Listing` contains it and the model is used everywhere, so any `model_dump()` on the socket leaks the game result. We'll introduce `ListingPublic(ListingCreate)` without `price` — we will not filter dicts at the socket layer.
+1. **`price` is a secret.** `Listing` contains it and the model is used everywhere, so any `model_dump()` on the socket leaks the game result. We'll introduce `ListingPublic(ListingCreate)` without `price` — we will not filter dicts at the socket layer. `ListingPublic` must also round `latitude`/`longitude` to 3 decimals (the ~100 m decision above): `ListingCreate` carries them exact, so the obvious `ListingCreate` minus `price` ships a coordinate precise enough to pin the listing on the Leaflet map, and a local player reads the price off the map.
 2. **Game core query is missing.** "N random listings in city X, each with a photo" doesn't exist in `listing_repository.py` and `list_listings` has no city filter at all. The SQL only lives as a one-liner in `README.md:200`. We will add `draw_listings(conn, city, count, price_band)`. Listings for the entire game are drawn **once at startup**, not per round.
 3. **Price outliers.** The data contains prices over 1,158,408 CZK/night. The `price BETWEEN 500 AND 20_000` band drops 54 out of 2,000 listings, including all castles. If we want an exceptionally luxurious round, the right shape is a weighted draw with a "wildcard round", not removing the band entirely.
 
@@ -188,46 +188,46 @@ The riskiest part right away, while it's cheap to rewrite. **No WebSockets.**
 
 **Add:** `src/api/ws.py`, `src/game/{bus,protocol}.py`, `tests/test_ws_lobby.py`
 
-`/ws` endpoint, envelope codec, connection registries, `InProcessBus` (per-room list of queues, one per connection). `create_room`, `join_room`, `set_settings`, `leave_room`, `close_room`, `lobby_updated`.
+`/ws` endpoint, envelope codec, connection registries, `InProcessBus` (per-room list of queues, one per connection). `create_room`, `join_room`, `set_settings`, `leave_room`, `close_room`, `lobby_updated`. **Change:** `src/game/state.py` — this phase needs the `PeerLeft` command that the race table (#L73) names and F1 never built; step 5 sends it through the room queue rather than writing `player.connected` from the endpoint. The phase card had no `Change:` line, which is how that nearly got missed.
 
 *Demo:* two `websocat` windows see each other in the same lobby via room code.
 *Acceptance:* host sees `player_joined`, closing connection yields `player_left`; `set_settings` from host changes city and rounds; from non-host or from host in `ROUND_OPEN` returns `error` without crashing the game; joining an already running room gets `4003`.
 
 ### F3 — orchestrated real-time game
 
-**Add:** `src/game/{room,selection}.py`, `src/models/listing_public.py`, `tests/test_game_flow.py`
+**Add:** `src/game/{room,selection}.py`, `src/models/listing_public.py`, `tests/test_game_flow.py`, `tests/test_no_price_leak.py` *(moved up from F4 — the first price crosses a socket in this phase, and `round_started.listing` is typed as a bare `dict` in `protocol.py`, which accepts anything)*
 **Change:** `src/repositories/listing_repository.py` (adding `draw_listings`, existing functions untouched)
 
-Actor loop with `loop.call_at` timer and `round_token`. `start_game` → `draw_listings`, `round_started` / `submit_guess` / `guess_count` / `round_ended`, `ListingPublic`.
+Actor loop with `loop.call_at` timer and `round_token` **(decide the timer mechanism before starting F2/step 4: #L52-61 waits with `wait_for(queue.get(), timeout)` and turns `TimeoutError` into `DeadlineReached`, this line says `loop.call_at`. Pick one — two mechanisms means two things minting `DeadlineReached`, which is the double-evaluation bug. F1's same-millisecond acceptance bullet is the net that catches it either way.)**. `start_game` → `draw_listings`, `round_started` / `submit_guess` / `guess_count` / `round_ended`, `ListingPublic`.
 
 *Demo:* a five-round game where round 1 closes after ~4s because everyone submitted, round 2 runs the full 30s, evaluation switches automatically, and final standings appear without clicking.
-*Acceptance:* **total SQL queries for the whole game = 2** (assert via a counting wrapper around the connection), no listing repeats within a game, late guess is rejected.
+*Acceptance:* **total SQL queries for the whole game = 2** (assert via a counting wrapper around the connection), no listing repeats within a game, late guess is rejected. Read the budget as a design constraint, not a test: photos live in their own table, so calling `list_photos` per round breaks it immediately — `draw_listings` has to return listings *with* their photos in one statement (a `ROW_NUMBER() OVER (PARTITION BY listing_id)` window query, not `ORDER BY RANDOM() LIMIT n`). `selection.py` is half SQL, and that is where this phase is hard.
 
 ### F4 — chaos resilience
 
-**Add:** `scripts/soak.py`, `tests/{test_resume,test_no_price_leak}.py`
-**Change:** `src/game/room.py` (reconnect, grace period, host transfer, cleanup)
+**Add:** `tests/test_resume.py` — ~~`scripts/soak.py`~~ **CUT 2026-11-29**, and `test_no_price_leak.py` moved up to F3
+**Change:** `src/game/room.py` (reconnect, grace period, cleanup, and `RoomSupervisor`, which F0 promised and nobody built) — host transfer **CUT 2026-11-29**
 
-`resume` + `seq` + circular buffer, disconnect doesn't block the round, `RoomSupervisor` cleans up idle rooms, host status transfers. `soak.py` spins up 10 rooms × 6 clients using stdlib `websockets`.
+`resume` + `seq` + circular buffer, disconnect doesn't block the round, `RoomSupervisor` cleans up idle rooms. Replay is proven by `test_resume.py` driving two or three clients, which is the same claim soak was making at a tenth of the cost.
 
 *Demo:* kill one client mid-round, the game continues; they return and `resume` puts them in the correct state.
-*Acceptance:* soak runs with 0 duplicate `seq` and 0 gaps, RSS growth under ~5 MB per room; price-leak test green.
+*Acceptance:* `test_resume.py` replays a missed range with 0 duplicate `seq` and 0 gaps; an idle room is reaped by the TTL. ~~RSS growth under ~5 MB per room~~ **cut with soak** — nothing in `requirements*.txt` can read another process's RSS, so the number was never measurable here. (The price-leak test went to F3, where the boundary it guards is created.)
 
 ### F5 — game over, results, "Play again"
 
 **Add:** `src/repositories/game_result_repository.py`, `tests/test_persistence.py`
 **Change:** `src/repositories/{schema,user_repository}.py`, `src/game/state.py`, `src/api/{ws,rest}.py`
 
-Two new tables (`game_result`, `game_result_player`) — new tables are safe according to the migration policy in `schema.py`, no `ALTER` statements. `record_results` writes multiple queries in a single commit and is idempotent via `(room_code, game_no)`. `add_global_score` uses `UPDATE users SET global_score = global_score + ?` instead of read-modify-write via `update_user`. `GET /api/leaderboard`. A logged-in guest mid-game receives `token_refresh` and their seat is upgraded so the whole game is saved, not just the remainder.
+Two new tables (`game_result`, `game_result_player`) — new tables are safe according to the migration policy in `schema.py`, no `ALTER` statements. `record_results` writes multiple queries in a single commit and is idempotent via `(room_code, game_no)`. `add_global_score` uses `UPDATE users SET global_score = global_score + ?` instead of read-modify-write via `update_user`. `GET /api/leaderboard`. A logged-in guest mid-game receives `token_refresh` and their seat is upgraded so the whole game is saved, not just the remainder. `restart_game` also lands here — it is a real `Room` transition (`GAME_OVER` → `LOBBY`, players and settings kept, scores reset) that F1 never built, and `Guessbnb.docx` requires it: *"Po ukončení hry má Host možnost spustit hru znovu (místnost i hráči budou přesunuti zpět do Lobby)."*
 
-*Acceptance:* `global_score` is an exact sum of round points (integer, no drift); repeated write of the same game changes nothing; host's "Play again" returns the whole room to the lobby with the same players; host leaves mid-game and the game continues with a new host; host's `close_room` closes the room and disconnects everyone; a host without `auth0_id` doesn't get persisted to the DB.
+*Acceptance:* `global_score` is an exact sum of round points (integer, no drift); repeated write of the same game changes nothing; `restart_game` returns the whole room to the lobby with the same players; host leaves mid-game and the game plays on hostless until the timer or `close_room` ends it *(host transfer cut — see F4)*; host's `close_room` closes the room and disconnects everyone; a host without `auth0_id` doesn't get persisted to the DB.
 
 ### F6 — Auth0 + deployment
 
 **Add:** `src/api/auth.py`, `Dockerfile`, `.dockerignore`, `tests/test_auth.py`
 **Change:** `src/api/{main,deps,ws}.py`, `requirements.txt`, `README.md`
 
-Auth0 signature verification using `PyJWT[crypto]`, `cachetools.TTLCache` for JWKS (10 min), `kid` rotation without restart, `alg: none` rejected. `DEV_AUTH` is toggleable and must reject `X-Dev-User` in prod. Message rate limiting per connection, `Origin` allowlist. `SIGTERM` handler: broadcast `room_closed{server_shutdown}`, one attempt to flush pending results, cancel timers, close connection. `Dockerfile` on python:3.11-slim, non-root user, `--workers 1` directly in `CMD`.
+Auth0 signature verification using `PyJWT[crypto]`, `cachetools.TTLCache` for JWKS (10 min), `kid` rotation without restart, `alg: none` rejected. `DEV_AUTH` is toggleable and must reject `X-Dev-User` in prod. ~~Message rate limiting per connection, `Origin` allowlist~~ **CUT 2026-11-29 — hardening the assignment does not ask for; the identity boundary stays, because persistence and the leaderboard are keyed to it.** `SIGTERM` handler: broadcast `room_closed{server_shutdown}`, one attempt to flush pending results, cancel timers, close connection. `Dockerfile` on python:3.11-slim, non-root user, `--workers 1` directly in `CMD`.
 
 *Acceptance:* real Auth0 token passes, expired token returns an error and `optional_identity` logs a warning; `docker stop` mid-round delivers `room_closed` to everyone and container exits with 0; `--workers 1` is visible in `docker inspect`; nothing from `data/` is in the image; `/healthz` is green within 2s of startup.
 
@@ -251,7 +251,7 @@ Intentionally preserved: Czech docstrings and comments in all new modules, `Fiel
 
 1. **`--workers 1` is a hard ceiling.** The day will come when this runs on a server and someone tries `--workers 4`. Let's document this in README and the `main.py` docstring.
 2. **Scoring contradicts the assignment.** `Guessbnb.docx` is the authoritative document and dictates `abs/real*100`. The reasoning for the deviation is detailed above.
-3. **Auth0: access token, or ID token?** The plan assumes an API identifier (`https://api.guessbnb.local`) and the SPA sends an `access_token` with an `aud` targeting it. If the SPA lacks a configured audience (default Auth0 SPA behavior), it sends an ID token with `aud = client_id` and every validation will fail. Decide before F6 — it's 10 minutes of work then, but a lost afternoon if found during testing.
+3. **Auth0: access token, or ID token?** The plan assumes an API identifier (`https://api.guessbnb.local`) and the SPA sends an `access_token` with an `aud` targeting it. If the SPA lacks a configured audience (default Auth0 SPA behavior), it sends an ID token with `aud = client_id` and every validation will fail. Decide before F6 — it's 10 minutes of work then, but a lost afternoon if found during testing. Only live if real verification is attempted; the `DEV_AUTH` path never looks at `aud`.
 4. **No durable write retries.** If the write fails at the end of the game, points are lost (players see them, the leaderboard doesn't). The correct fix is an outbox table, which violates the "game only in RAM" rule. We prioritized the game over the leaderboard; at least `game_finished{persisted: false}` will declare it loudly.
 5. **Public leaderboard shows usernames.** `users.username` has no unique index or content moderation — today, two people can be named `You`. The name also comes from an Auth0 claim we don't control. The bare minimum is uniqueness + length constraint, but that's not a task for the backend itself. Guest names are never persisted.
 6. **Single shared `aiosqlite` connection serializes DB work for all rooms onto a single thread.** Harmless at 2 queries per game — specifically because of the upfront batch draw. Escape hatch if queries slow down: a second read-only connection just for draws. Do not implement it yet.
@@ -264,9 +264,53 @@ Intentionally preserved: Czech docstrings and comments in all new modules, `Fiel
 In this order, after completing F6 entirely:
 
 1. `pytest` — actor tests (fake clocks, no sockets) fail whenever a round is evaluated twice or a guess is lost. Price-leak test verifies the absence of `price` in all outbound messages.
-2. `uvicorn src.api.main:app --workers 1` + two WebSocket clients: create room → join via code → start → 2 rounds → `game_finished`. The script stays in `scripts/play_demo.py` and serves as manual acceptance for every subsequent phase.
+2. `uvicorn src.api.main:app --workers 1` + two WebSocket clients: create room → join via code → start → 2 rounds → `game_finished`. The script stays in `scripts/play_demo.py` and serves as manual acceptance for every subsequent phase — named by no `Add:` list ever written, so it belongs to F3, the first phase with something worth driving end to end.
 3. Query `users.global_score` after the game and **again after a process restart** — the value must survive. This is the entire consequence of the "RAM only for game" rule.
 4. `GET /api/leaderboard` matches the DB query and the guest isn't in it.
 5. Kill a client mid-round: the game finishes without them, `resume` puts them back in state.
-6. `python scripts/soak.py` — 10 rooms × 6 clients, 0 duplicate `seq`.
+6. ~~`python scripts/soak.py` — 10 rooms × 6 clients, 0 duplicate `seq`~~ → `pytest tests/test_resume.py`, cut with soak.
 7. `docker build` + `docker run` + step 2 inside the container; `docker stop` mid-round.
+
+---
+
+## Scope cuts — 2026-11-29
+
+Two dates set this: **7 Dec** for working code, **14–17 Dec** for being able to explain every line of it. The yardstick for what may go is `Guessbnb.docx`, because risk 2 above already declares it the authoritative document — not how hard each item feels. Anything the document does not name is fair game; anything it names stays, even when it is Docker.
+
+### Cut — the assignment does not ask for any of it
+
+| item | was in | checked against the docx | what stands in its place |
+|---|---|---|---|
+| `scripts/soak.py` | F4 | absent entirely | `tests/test_resume.py` with two or three clients — same claim about `seq`, a tenth of the cost |
+| RSS growth < ~5 MB/room | F4 acceptance | absent | nothing. No dependency in either requirements file can read another process's RSS, so it was never measurable on this machine |
+| Host transfer | F4, F5 acceptance | absent. The docx lists Host's rights — set params, start, close, restart — and transferring is not among them | hostless room: host commands answer `NOT_HOST`, the timer advances the room anyway |
+| `Origin` allowlist | F6 | absent | nothing |
+| per-connection rate limiting | F6 | absent | nothing |
+
+### Kept — the assignment names each of these
+
+| item | the docx sentence that forces it | how it stays cheap |
+|---|---|---|
+| Docker | *"Celá aplikace **musí být plně kontejnerizována** pomocí nástroje Docker"* | ~20 lines on `python:3.11-slim`, `--workers 1` in `CMD`, done last, time-boxed to two hours. It is the cheapest mandated item on the list |
+| Auth0 / JWT / no local passwords | three separate sentences, incl. *"autorizován **výhradně** pomocí JWT tokenů přes Auth0"* | the `DEV_AUTH` stub already satisfies the mandated shape — a JWT arrives, `auth0_id` maps the user, no password in SQLite. Cut the tenant (JWKS fetch, `kid` rotation), never the boundary: F5's persistence and the leaderboard are both keyed to identity |
+| Leaderboard + saving results | *"Každý hráč si může zobrazit globální žebříček"*, *"uloží výsledky … a přepočítá jejich umístění"* | one `GET` and one `SELECT … ORDER BY global_score`. *"přepočítá umístění"* is read as: the ordering is the ranking — no rank column, no re-ranking |
+| `restart_game` | *"Po ukončení hry má Host možnost spustit hru znovu (místnost i hráči budou přesunuti zpět do Lobby)"* | mandatory and, until today, unscheduled. Now F5's, as a real `Room` transition |
+| disconnect must not freeze the room | *"Systém detekuje nečekané odpojení hráče a zabrání zamrznutí hry pro ostatní"* | already true via `_waiting()`; F4's `PeerLeft` makes it official. This is the sentence the host-transfer cut was mistaken for |
+| photos from R2 | *"distribuována přes cloudové S3 kompatibilní úložiště (Cloudflare R2)"* | already satisfied by `scraper.py`'s `put_object` — `photos.image_url` is an R2 URL. The backend only forwards it; no new work in any phase |
+
+### Decisions still owed, each before the phase that needs it
+
+1. **F3's timer** — `wait_for(queue.get(), timeout)` (#L52-61) or `loop.call_at` (F3's card). Must be picked before F2/step 4, or the room loop gets written twice.
+2. **The weighted wildcard round** (#L157) — the docx says nothing about castles, so this is "do we want it", not a requirement. Answer before `selection.py`.
+3. **Access token or ID token** (risk 3) — only if real verification is attempted after all.
+4. **`DECISIONS.md` still needs the twin of every cut above**, the way the scoring deviation has one. A cut written only here reads as drift by December.
+
+### A question this revision cannot answer
+
+`Guessbnb.docx` requires a frontend: *"Frontend bude postaven čistě na Vanilla JS (s využitím Leaflet.js pro vykreslování map)"* and responsive down to phones. There is no `.html` and no `.js` in this repository, and the roadmap never mentions the client beyond sending it fields. If that half is someone else's or another deadline, fine — this file is the backend half and the table above is the whole argument. If it is yours and unwritten, the backend cut list is the wrong lever and nothing here changes the plan.
+
+### What it buys
+
+Roughly a day (soak, host transfer, the two hardening items), against about two hours of Docker put back. Against 8 calendar days for the 7–9 estimated, that is a day of slack — held only if F3 behaves, since F3 and F4 together are around 60% of what is left.
+
+**On the annotations rather than deletions:** line numbers in this file are cited from `protocol.py`, `ws.py`, `f2_steps.md` and the devlog, so removing a line silently breaks every reference below it. When a phase is finished, leave its annotations; outcomes belong in `docs/devlog/`.

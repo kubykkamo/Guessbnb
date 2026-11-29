@@ -36,5 +36,10 @@ class InProcessBus:
         for queue in self.queues.values():
             queue.put_nowait(event)
 
+    def send(self, player_id, event):
+        if player_id in self.queues:
+            self.queues[player_id].put_nowait(event)
+        else:
+            return
 
     
