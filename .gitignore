@@ -4,6 +4,7 @@ data/
 photos/
 .env
 .vscode/
+docs/devlog/
 .claude/
 *.py[cod]
 tools/
