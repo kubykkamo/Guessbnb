@@ -71,7 +71,7 @@ The second fail-safe is `round_token`: each `round_started` gets a token, carrie
 | Timer vs. late guess | Both are messages in the same queue, `handle()` checks `phase` and `round_token`. |
 | Guess for an already finished round | `error: STALE_ROUND`, state doesn't change. |
 | Disconnect mid-round | `PeerLeft` marks `connected=False` and **leaves the player in the roster** — score and previous guesses remain. The round only waits for connected players. Cleanup happens after a grace period or game end. |
-| Reconnect | `resume {player_id, last_seq}` → replay from a circular buffer of the last ~200 events. If they slipped out, a full `room_state` snapshot is sent. |
+| Reconnect | **Event replay CUT 2026-11-29.** `Guessbnb.docx` asks only that a disconnect not freeze the room — *"Systém detekuje nečekané odpojení hráče a zabrání zamrznutí hry pro ostatní"* — which is about the other players, and never says a lost player comes back. What stays: `resume` reattaches the seat and answers with a full `room_state` snapshot — the fallback this very row described, and `_snapshot()` is already written. The `deque(maxlen=200)` + `last_seq` gap detection is purely additive later. |
 | Empty room leaking forever | `RoomSupervisor` kills actors without players after a TTL and on `close_room`. **Owned by F4** — it was promised on `app.state` back in F0 and never landed; F6 also needs it, because `SIGTERM` has to reach every room. |
 | Double `start_game` | Transition is state-conditional → `error: INVALID_STATE`. |
 | Host leaves mid-game | **CUT 2026-11-29 — host transfer is not in `Guessbnb.docx`.** What the document does require is only that a disconnect must not freeze the room, and that already holds: `_waiting()` waits on connected players, and `REVEALING` closes itself on the timer (#L90) so no host is needed to advance. A hostless room answers `NOT_HOST` to host commands and plays on. |
@@ -99,7 +99,7 @@ Envelope: `{"t": "<type>", "seq": <int>, "data": {...}}`. Pydantic discriminated
 |---|---|---|
 | `create_room` | `{display_name, token?}` | anyone |
 | `join_room` | `{code, display_name, token?}` | anyone, `phase == LOBBY` |
-| `resume` | `{player_id, token, last_seq}` | player already seated |
+| `resume` | `{player_id, token, last_seq}` | player already seated — **kept, reduced 2026-11-29:** reattach + snapshot, no replay. `last_seq` is accepted and ignored until a buffer exists, so the envelope does not change when the buffer arrives |
 | `set_settings` | `{city, rounds}` | host, `LOBBY` |
 | `start_game` | `{}` | host, `LOBBY` — **and `restart_game` is missing from this table ever since it was written:** host, `GAME_OVER` → `LOBBY` with the same players, mandated by `Guessbnb.docx` ("spustit hru znovu"), lands in F5. Called three names in three places, which is why it kept getting lost. |
 | `submit_guess` | `{round, price}` | player, `ROUND_OPEN`, `round == round_token` |
@@ -120,7 +120,7 @@ Envelope: `{"t": "<type>", "seq": <int>, "data": {...}}`. Pydantic discriminated
 | `guess_count` | `{n, of}` — how many submitted, not the values |
 | `round_ended` | `{actual_price, results[], standings[]}` |
 | `game_finished` | `{standings[], persisted}` |
-| `player_joined` / `player_left` / `player_reconnected` | `{player_id, display_name}` |
+| `player_joined` / `player_left` / `player_reconnected` | `{player_id, display_name}` — `player_reconnected` has no producer while replay is cut; it stays in the codec, sharing `PlayerPayload` with the other two |
 | `room_closed` | `{reason}` |
 | `error` | `{code, message}` |
 
@@ -203,15 +203,15 @@ Actor loop with `loop.call_at` timer and `round_token` **(decide the timer mecha
 *Demo:* a five-round game where round 1 closes after ~4s because everyone submitted, round 2 runs the full 30s, evaluation switches automatically, and final standings appear without clicking.
 *Acceptance:* **total SQL queries for the whole game = 2** (assert via a counting wrapper around the connection), no listing repeats within a game, late guess is rejected. Read the budget as a design constraint, not a test: photos live in their own table, so calling `list_photos` per round breaks it immediately — `draw_listings` has to return listings *with* their photos in one statement (a `ROW_NUMBER() OVER (PARTITION BY listing_id)` window query, not `ORDER BY RANDOM() LIMIT n`). `selection.py` is half SQL, and that is where this phase is hard.
 
-### F4 — chaos resilience
+### F4 — chaos resilience — **reduced 2026-11-29** to disconnects, cleanup and a snapshot rejoin; event replay cut
 
-**Add:** `tests/test_resume.py` — ~~`scripts/soak.py`~~ **CUT 2026-11-29**, and `test_no_price_leak.py` moved up to F3
-**Change:** `src/game/room.py` (reconnect, grace period, cleanup, and `RoomSupervisor`, which F0 promised and nobody built) — host transfer **CUT 2026-11-29**
+**Add:** `tests/test_disconnect.py` (was `test_resume.py`, renamed because replay is gone) — ~~`scripts/soak.py`~~ **CUT 2026-11-29**, and `test_no_price_leak.py` moved up to F3
+**Change:** `src/game/room.py` (`PeerLeft`, grace period, cleanup, and `RoomSupervisor`, which F0 promised and nobody built) — host transfer **CUT 2026-11-29**, event replay **CUT 2026-11-29**
 
-`resume` + `seq` + circular buffer, disconnect doesn't block the round, `RoomSupervisor` cleans up idle rooms. Replay is proven by `test_resume.py` driving two or three clients, which is the same claim soak was making at a tenth of the cost.
+Disconnect does not block the round — the one connection sentence the assignment contains — plus a `resume` that reattaches a seat and answers with `_snapshot(room)`, and `RoomSupervisor` reaping idle rooms. `seq` keeps being minted from the first event: it is free, it is already wired, and it is how a future client will detect that it missed something. Only its consumer is gone.
 
-*Demo:* kill one client mid-round, the game continues; they return and `resume` puts them in the correct state.
-*Acceptance:* `test_resume.py` replays a missed range with 0 duplicate `seq` and 0 gaps; an idle room is reaped by the TTL. ~~RSS growth under ~5 MB per room~~ **cut with soak** — nothing in `requirements*.txt` can read another process's RSS, so the number was never measurable here. (The price-leak test went to F3, where the boundary it guards is created.)
+*Demo:* kill one client mid-round, the game continues without them; they reconnect with the `player_id` the client kept, and `resume` answers with a snapshot of the round in progress.
+*Acceptance:* `test_disconnect.py` proves the round evaluates with a ghost seat in the roster, and that `resume` returns the phase, round number and round token the player is actually in. ~~replays a missed range with 0 duplicate `seq` and 0 gaps~~ **cut with the buffer.** ~~RSS growth under ~5 MB per room~~ **cut with soak** — nothing in `requirements*.txt` can read another process's RSS, so the number was never measurable here. (The price-leak test went to F3, where the boundary it guards is created.)
 
 ### F5 — game over, results, "Play again"
 
@@ -267,8 +267,8 @@ In this order, after completing F6 entirely:
 2. `uvicorn src.api.main:app --workers 1` + two WebSocket clients: create room → join via code → start → 2 rounds → `game_finished`. The script stays in `scripts/play_demo.py` and serves as manual acceptance for every subsequent phase — named by no `Add:` list ever written, so it belongs to F3, the first phase with something worth driving end to end.
 3. Query `users.global_score` after the game and **again after a process restart** — the value must survive. This is the entire consequence of the "RAM only for game" rule.
 4. `GET /api/leaderboard` matches the DB query and the guest isn't in it.
-5. Kill a client mid-round: the game finishes without them, `resume` puts them back in state.
-6. ~~`python scripts/soak.py` — 10 rooms × 6 clients, 0 duplicate `seq`~~ → `pytest tests/test_resume.py`, cut with soak.
+5. Kill a client mid-round: the game finishes without them; reconnecting with the kept `player_id` returns a snapshot of the round in progress. No missed-event playback — that is cut.
+6. ~~`python scripts/soak.py` — 10 rooms × 6 clients, 0 duplicate `seq`~~ → `pytest tests/test_disconnect.py`. Cut with soak, and the `seq` claim it made went with the replay buffer.
 7. `docker build` + `docker run` + step 2 inside the container; `docker stop` mid-round.
 
 ---
@@ -281,11 +281,12 @@ Two dates set this: **7 Dec** for working code, **14–17 Dec** for being able t
 
 | item | was in | checked against the docx | what stands in its place |
 |---|---|---|---|
-| `scripts/soak.py` | F4 | absent entirely | `tests/test_resume.py` with two or three clients — same claim about `seq`, a tenth of the cost |
+| `scripts/soak.py` | F4 | absent entirely | `tests/test_disconnect.py` with two or three clients on one loop, which is what a soak was actually proving. (Its "0 duplicate `seq`" claim retired with the replay buffer.) Note *why* a soak was unreliable here: two `TestClient.websocket_connect` contexts run on separate event loops, so cross-socket fan-out cannot be observed in-process at all |
 | RSS growth < ~5 MB/room | F4 acceptance | absent | nothing. No dependency in either requirements file can read another process's RSS, so it was never measurable on this machine |
 | Host transfer | F4, F5 acceptance | absent. The docx lists Host's rights — set params, start, close, restart — and transferring is not among them | hostless room: host commands answer `NOT_HOST`, the timer advances the room anyway |
 | `Origin` allowlist | F6 | absent | nothing |
 | per-connection rate limiting | F6 | absent | nothing |
+| **event replay** — `deque(maxlen=200)` per room, `last_seq` gap detection, replay loop | F4 | absent. The docx's only connection sentence is *"Systém detekuje nečekané odpojení hráče a zabrání zamrznutí hry pro ostatní"* — about the **other** players not freezing, not about the lost one returning | `resume` → reattach the seat → `_snapshot(room)`, ~2 h instead of ~1.5 days. Additive later: one deque and one loop, no existing shape changes |
 
 ### Kept — the assignment names each of these
 
@@ -295,7 +296,7 @@ Two dates set this: **7 Dec** for working code, **14–17 Dec** for being able t
 | Auth0 / JWT / no local passwords | three separate sentences, incl. *"autorizován **výhradně** pomocí JWT tokenů přes Auth0"* | the `DEV_AUTH` stub already satisfies the mandated shape — a JWT arrives, `auth0_id` maps the user, no password in SQLite. Cut the tenant (JWKS fetch, `kid` rotation), never the boundary: F5's persistence and the leaderboard are both keyed to identity |
 | Leaderboard + saving results | *"Každý hráč si může zobrazit globální žebříček"*, *"uloží výsledky … a přepočítá jejich umístění"* | one `GET` and one `SELECT … ORDER BY global_score`. *"přepočítá umístění"* is read as: the ordering is the ranking — no rank column, no re-ranking |
 | `restart_game` | *"Po ukončení hry má Host možnost spustit hru znovu (místnost i hráči budou přesunuti zpět do Lobby)"* | mandatory and, until today, unscheduled. Now F5's, as a real `Room` transition |
-| disconnect must not freeze the room | *"Systém detekuje nečekané odpojení hráče a zabrání zamrznutí hry pro ostatní"* | already true via `_waiting()`; F4's `PeerLeft` makes it official. This is the sentence the host-transfer cut was mistaken for |
+| disconnect must not freeze the room | *"Systém detekuje nečekané odpojení hráče a zabrání zamrznutí hry pro ostatní"* | already true via `_waiting()`; F4's `PeerLeft` makes it official. This is the sentence both the host-transfer cut **and the reconnect cut** were measured against — it is the mandate they were mistaken for, and it is not cuttable |
 | photos from R2 | *"distribuována přes cloudové S3 kompatibilní úložiště (Cloudflare R2)"* | already satisfied by `scraper.py`'s `put_object` — `photos.image_url` is an R2 URL. The backend only forwards it; no new work in any phase |
 
 ### Decisions still owed, each before the phase that needs it
@@ -303,7 +304,8 @@ Two dates set this: **7 Dec** for working code, **14–17 Dec** for being able t
 1. **F3's timer** — `wait_for(queue.get(), timeout)` (#L52-61) or `loop.call_at` (F3's card). Must be picked before F2/step 4, or the room loop gets written twice.
 2. **The weighted wildcard round** (#L157) — the docx says nothing about castles, so this is "do we want it", not a requirement. Answer before `selection.py`.
 3. **Access token or ID token** (risk 3) — only if real verification is attempted after all.
-4. **`DECISIONS.md` still needs the twin of every cut above**, the way the scoring deviation has one. A cut written only here reads as drift by December.
+4. **What the client says when a socket dies with no replay behind it.** With `resume` reduced to a snapshot rejoin, a player who reconnects *without* a kept `player_id` hits `phase != LOBBY` and is refused outright — a hard lockout, not a message. There is no frontend yet, so this is a decision being made now, not a gap left for later: either the client keeps the `player_id` and rejoins, or it shows a plain "you are out of this game" screen. A spinner is the one wrong answer.
+5. **`DECISIONS.md` still needs the twin of every cut above**, the way the scoring deviation has one. A cut written only here reads as drift by December.
 
 ### A question this revision cannot answer
 
@@ -311,6 +313,8 @@ Two dates set this: **7 Dec** for working code, **14–17 Dec** for being able t
 
 ### What it buys
 
-Roughly a day (soak, host transfer, the two hardening items), against about two hours of Docker put back. Against 8 calendar days for the 7–9 estimated, that is a day of slack — held only if F3 behaves, since F3 and F4 together are around 60% of what is left.
+Roughly two and a half days now: a day for soak, host transfer and the two F6 hardening items, plus ~1.5 days for the replay buffer, against about two hours of Docker and ~2 h of snapshot rejoin put back. F4 goes from ~2 days to roughly half a day. Against 8 calendar days for the 7–9 estimated, that is about two days of slack — which is not a luxury, because the frontend the docx demands is still unwritten and unpriced.
+
+The test each of these cuts passed, and the one this section cannot give: a cut is clean when adding it back later is *additive* — the replay buffer needs one deque per room and one loop, and touches nothing that exists. That is why reconnect is here while `ListingPublic`, identity and `restart_game` are above: for those, cutting means rebuilding, and a graded demo of a game that leaks its prices or cannot be restarted does not get the benefit of the doubt.
 
 **On the annotations rather than deletions:** line numbers in this file are cited from `protocol.py`, `ws.py`, `f2_steps.md` and the devlog, so removing a line silently breaks every reference below it. When a phase is finished, leave its annotations; outcomes belong in `docs/devlog/`.
