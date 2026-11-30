@@ -62,8 +62,16 @@ class NextRound:
 class DeadlineReached:           # minted by the actor loop, never by a client
     token: int
 
+@dataclass(frozen=True)
+class PeerLeft:
+    player_id: str
 
 # --- EVENTS ---
+
+@dataclass(frozen=True)
+class PlayerLeft:
+    player_id: str
+    display_name: str
 
 @dataclass
 class LobbyUpdated:
@@ -155,7 +163,13 @@ class Room:
                 if token != self.round_token:
                     return []          # stale timer - discard, do not error a client
                 return self._deadline()
-
+            case PeerLeft(player_id=pid):
+                if pid not in self.players or not self.players[pid].connected:
+                    return []      # unknown seat, or already left — leave_room and the endpoint's
+                                   # finally both send PeerLeft, so the second one must be silent
+                p = self.players[pid]
+                p.connected = False
+                return [PlayerLeft(p.player_id, p.display_name)]
             case _:
                 return [Error("UNKNOWN_COMMAND", type(cmd).__name__)]
 

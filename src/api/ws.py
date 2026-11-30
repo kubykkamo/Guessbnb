@@ -1,21 +1,22 @@
-"""The /ws endpoint. F2 step 3 — a connection is two tasks, events arrive through a bus.
+"""The /ws endpoint. F2 step 5 — two tasks per connection, a room task, and clean goodbyes.
 
 The endpoint's whole judgement is: which socket did this frame arrive on, and which sockets
 does the answer belong to. No game logic here — legality is Room.handle()'s (#L24) — and no
 DB and no clock arithmetic either. What does live here: the socket, the two tasks, the
-routing, and the outbound snapshot.
+routing, and the outbound snapshot. The routing is room-scoped since step 5 — the bus keys
+queues by (room_code, player_id), so one lobby's events reach exactly one lobby — and every
+fan-out here says which room it means.
 
 Still absent, each owed to a step that is named rather than guessed at:
-  * disconnect handling. When a client vanishes, read() raises and the write task stays
-    parked on queue.get() — gather does not cancel its siblings — so bus.unregister is never
-    called. Step 5 owns this, together with connected=False and player_left (#L73).
-  * lobby_updated and the room's own command queue (#L48) — step 4.
-  * close codes 4003 / 4004 (#L129) — step 5.
-  * RoomSupervisor, promised on app.state by #L166 and never built; idle cleanup is F4.
-  * fan-out is PROCESS-WIDE, not room-scoped, and so is the newcomer's own player_joined.
-    Both are deferred on purpose for step 3, whose check needs exactly one room: see
-    devlog 2026-11-29-03. The change when it is made is register(room_code, ...) plus an
-    `if pid != me.player_id`, and nothing else.git
+  * write() assumes it owns the socket's goodbye. If the socket dies while an event is queued,
+    send_text raises and the exception travels out through asyncio.wait's task.result() —
+    uvicorn logs a 500 and the client sees 1006 where a quiet return would do.
+  * RoomSupervisor, promised on app.state by #L166 and never built: nothing reaps a ghost seat
+    or a room task whose last player left. Idle cleanup is F4. MAX_PLAYERS counts *connected*
+    players, so ghosts can no longer lock a room against joins — they still hold a seat, and
+    in a game, a score.
+  * 4003 is wired and correct but unreachable in F2 — no F2 command leaves LOBBY. Proven at
+    Room level until F3, per the 4003 paradox in f2_steps.md step 6.
 """
 
 import asyncio
@@ -27,14 +28,16 @@ import traceback
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from src.game.bus import InProcessBus
-from src.config import CODE_ALPHABET, ROOM_CODE_LENGTH
+from src.config import CODE_ALPHABET, ROOM_CODE_LENGTH, MAX_PLAYERS
 from src.game.protocol import (
     CmdCreateRoom, CmdJoinRoom, CmdSetSettings,
     EvtError, EvtPlayerJoined, EvtRoomJoined, 
-    ErrorPayload, PlayerPayload, EvtLobbyUpdated, LobbyUpdatedPayload,
-    RoomJoinedPayload, YouPayload, decode_command, encode,
+    ErrorPayload, PlayerPayload, EvtLobbyUpdated, 
+    LobbyUpdatedPayload, RoomJoinedPayload, YouPayload, CmdLeaveRoom, CmdCloseRoom,
+    decode_command, encode, EvtPlayerLeft, EvtRoomClosed, RoomClosedPayload
 )
-from src.game.state import Phase, Player, Room, SetSettings, LobbyUpdated, Error
+from src.game.state import (Phase, Player, Room, SetSettings, 
+LobbyUpdated, Error, PeerLeft, PlayerLeft)
 
 router = APIRouter()
 
@@ -77,6 +80,8 @@ def _seat(room: Room, display_name: str, *, host: bool = False) -> Player:
     direct write into room.players is planned debt — from step 4 on, only the room's own
     task touches state (#L48).
     """
+    
+    
     player = Player(player_id=str(uuid.uuid4()), display_name=display_name, is_host=host)
     room.players[player.player_id] = player
     return player
@@ -168,9 +173,42 @@ def _wire(app, room, event):            # state.py event -> wire model, the #L24
                                        players=[_player_dict(p) for p in ps], settings=s))
         case Error(code=c, message=m):
             return EvtError(data=ErrorPayload(code=c, message=m))
+        case PlayerLeft(player_id=pid, display_name=dn):
+            return EvtPlayerLeft(seq=_next_seq(app, room.room_code),
+                                 data=PlayerPayload(player_id=pid,display_name=dn))
+        
         case _ as unknown:
             print(f"[ws] unmapped event: {type(unknown).__name__}")
             return None
+
+def _send_to_room(ws, room: Room, cmd) -> bool:
+    """Hand a command to the room's own task. False if the room is gone.
+
+    Returns rather than raises, because close_room deletes the queue and a guest can be holding
+    a `room` reference to a room that no longer exists. Letting that raise KeyError would kill
+    read() mid-request and take the socket down with it.
+    """
+    target = ws.app.state.room_queues.get(room.room_code)
+    if target is None:
+        return False
+    target.put_nowait(cmd)
+    return True
+
+
+async def _room_gone(ws, q: asyncio.Queue) -> None:
+    """Answer, then end this connection cleanly — the room was closed under it.
+
+    The order matters: the refusal and the None sentinel go in first, so write() delivers the
+    error and returns before close(). Exiting read() with a KeyError instead would leave the
+    endpoint without a close frame and the client would see 1006, "the connection died".
+    """
+    q.put_nowait(_refuse("ROOM_CLOSED", "this room no longer exists"))
+    q.put_nowait(None)
+    await asyncio.sleep(0)     # let write() run: it drains the queue (refusal, then None, then
+                               # returns). Without the yield close() wins the race and the client
+                               # sees a bare 1000 with no idea why.
+    await ws.close(code=1000, reason="room closed")
+
 
 # --- the two tasks of one connection -------------------------------------------------
 
@@ -184,7 +222,13 @@ async def write(ws: WebSocket, connection: dict) -> None:
     """
     queue: asyncio.Queue = connection["queue"]
     while True:
-        await ws.send_text(encode(await queue.get()))
+        event = await queue.get()
+        if event is None:
+            return
+        await ws.send_text(encode(event))
+        if isinstance(event, EvtRoomClosed):
+            await ws.close(code=1000, reason=event.data.reason)
+            return
 
 
 async def read(ws: WebSocket, connection: dict) -> None:
@@ -195,7 +239,7 @@ async def read(ws: WebSocket, connection: dict) -> None:
     """
     room: Room | None = None
     me: Player | None = None
-    q = connection["queue"]                       # this socket's own mailbox
+    q = connection["queue"]              # this socket's own mailbox, shared with write()
 
     while True:
         raw = await ws.receive_text()
@@ -218,13 +262,18 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     me = _seat(room, d.display_name, host=True)
                     # registered BEFORE the first put: a queue registered after the first
                     # send is not listening yet and misses its own room_joined.
-                    ws.app.state.bus.register(me.player_id, q)
+                    ws.app.state.bus.register(code, me.player_id, q)
                     ws.app.state.room_queues[code] = asyncio.Queue()
                     ws.app.state.room_tasks[code] = asyncio.create_task(
                         room_loop(ws.app, room, ws.app.state.room_queues[code]))
                     connection["player_id"] = me.player_id
+                    connection["room_code"] = room.room_code
                     q.put_nowait(_joined(ws.app, room, me))
-                    ws.app.state.bus.broadcast(_player_joined(ws.app, room, me))
+                    # nobody to tell yet — the creator is the only seat, and excluded below
+                    # because room_joined already listed them. This is a no-op today and correct
+                    # the moment a second room exists.
+                    ws.app.state.bus.broadcast(code, _player_joined(ws.app, room, me),
+                                               exclude=me.player_id)
 
             case CmdJoinRoom(data=d):
                 # code looked up exactly as typed — no strip, no case-folding. Decided
@@ -234,33 +283,77 @@ async def read(ws: WebSocket, connection: dict) -> None:
                 elif (target := ws.app.state.rooms.get(d.code)) is None:
                     q.put_nowait(_refuse("NO_ROOM", f"no room {d.code}"))
                 elif target.phase is not Phase.LOBBY:        # #L100: anyone, phase == LOBBY
-                    # Step 5 turns this branch into close(code=4003) — accept, then hang up
-                    # with a reason, which is the only way to say why. Until close codes
-                    # exist it answers as the state guard that it is.
-                    q.put_nowait(_refuse(
-                        "INVALID_STATE", f"{target.phase.value}: needs LOBBY"))
+                    # accept, then hang up with a reason — the only way to tell a client WHY,
+                    # since a WebSocket has no status codes. Wired and correct, but unreachable
+                    # in F2: no F2 command leaves LOBBY, so nothing can be proven here until F3
+                    # makes the phase reachable. The 4003 paradox, f2_steps.md step 6.
+                    await ws.close(code=4003, reason="room already running")
+                    q.put_nowait(None)
+                    return
+                elif sum(p.connected for p in target.players.values()) >= MAX_PLAYERS:
+                    # connected, not seated: config.py calls MAX_PLAYERS "Connected players
+                    # (3 / 10)", and nothing reaps ghosts until F4's TTL — counting seats here
+                    # would let a room that churned become permanently unjoinable.
+                    await ws.close(code=4004, reason="room full")
+                    q.put_nowait(None)
+                    return
+
                 else:
                     room = target
                     me = _seat(room, d.display_name)
-                    ws.app.state.bus.register(me.player_id, q)
+                    ws.app.state.bus.register(room.room_code, me.player_id, q)
                     connection["player_id"] = me.player_id
+                    connection["room_code"] = room.room_code
                     q.put_nowait(_joined(ws.app, room, me))
                     # fan-out: the other tab learns about this seat unasked, which is
-                    # acceptance bullet 1. Unfiltered on purpose this step — the newcomer
-                    # receives its own player_joined, and a second room would too. Both go
-                    # with room-scoped registration; see the module docstring, devlog -03.
-                    ws.app.state.bus.broadcast(_player_joined(ws.app, room, me))
+                    # acceptance bullet 1. The newcomer is excluded — room_joined already
+                    # announced them, and a client that receives its own arrival renders a
+                    # phantom. Both halves of devlog 2026-11-29-03's deferred pair, done here.
+                    ws.app.state.bus.broadcast(room.room_code, _player_joined(ws.app, room, me),
+                                               exclude=me.player_id)
             
             case CmdSetSettings(data=d):
                 if room is None:
                     q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
+                elif not _send_to_room(ws, room, SetSettings(player_id=me.player_id,
+                                                             city=d.city, rounds=d.rounds)):
+                    await _room_gone(ws, q)
+                    return
+
+            case CmdLeaveRoom(data=d):
+                if room is None:
+                    q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
                 else:
-                    ws.app.state.room_queues[room.room_code].put_nowait(SetSettings(player_id=me.player_id,
-                    city=d.city, rounds=d.rounds))
+                    ws.app.state.bus.unregister(room.room_code, me.player_id)
+                    # ignored if the room is already closed — there is nobody left to tell
+                    _send_to_room(ws, room, PeerLeft(player_id=me.player_id))
+                    await ws.close(code=1000, reason="left room")
+                    q.put_nowait(None)
+                    return
+            case CmdCloseRoom(data=d):
+                if room is None:
+                    q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
+                elif not me.is_host:
+                    q.put_nowait(_refuse("NOT_HOST", "only host can close a room"))
+                else:
+                    code = room.room_code
+                    # every socket of THIS room, and each one's write() hangs itself up on it.
+                    # Deliberately not exclude=me: the host asked for the room to end too.
+                    ws.app.state.bus.broadcast(code, EvtRoomClosed(
+                        seq=_next_seq(ws.app, code),
+                        data=RoomClosedPayload(reason="closed_by_host")))
+                    task = ws.app.state.room_tasks.pop(code, None)
+                    if task is not None:
+                        task.cancel()
+                    ws.app.state.rooms.pop(code, None)
+                    ws.app.state.room_queues.pop(code, None)
+                    ws.app.state.seqs.pop(code, None)
+                    
+
                                                                                                                                
-            # Everything else is a later step's new idea, and is told so rather than going
-            # quietly: set_settings lands in step 4, leave_room and close_room in step 5,
-            # the game commands in F3.
+            # Everything left on the wire belongs to a later phase, and is told so rather than
+            # going quietly: start_game, submit_guess, next_round and their timer are F3, resume
+            # is F4's reduced rejoin, token_refresh is F5's seat upgrade.
             case _ as later:
                 q.put_nowait(_refuse(
                     "NOT_YET", f"{type(later).__name__} is wired in a later step"))
@@ -276,9 +369,10 @@ async def room_loop(app, room: Room, queue: asyncio.Queue) -> None:
                 if wire_evt is None:
                     continue
                 if isinstance(wire_evt, EvtError):
-                    app.state.bus.send(cmd.player_id, wire_evt)
+                    # a refusal is private: F2's acceptance turns on the peer seeing nothing
+                    app.state.bus.send(room.room_code, cmd.player_id, wire_evt)
                 else:
-                    app.state.bus.broadcast(wire_evt)
+                    app.state.bus.broadcast(room.room_code, wire_evt)
         except Exception:
             traceback.print_exc()
             
@@ -294,17 +388,37 @@ async def ws_endpoint(ws: WebSocket) -> None:
     # and none of it arrived from the client, so none of it can be forged. The queue is built
     # here, before either task starts, because a task that registered after its first send
     # would miss its own room_joined.
-    connection = {"queue": asyncio.Queue(), "player_id": None}
-
+    connection = {"queue": asyncio.Queue(), "player_id": None, "room_code":None}
+    write_task = asyncio.create_task( write(ws, connection))
+    read_task = asyncio.create_task(read(ws, connection))
     try:
-        # The one gather the roadmap allows (#L48): the two halves of ONE connection, never
-        # a gather across game logic.
-        await asyncio.gather(read(ws, connection), write(ws, connection))
+        # f2_steps.md #L131 spells this as gather(read(), write()), and #L48's ban is on
+        # gathering ACROSS GAME LOGIC — these are still the two halves of one connection. But
+        # gather waits for both, and both never finish: it does not cancel a sibling, so a dead
+        # read left write() parked on queue.get() holding a dead socket. wait(FIRST_COMPLETED)
+        # returns as soon as either half ends, and task.result() re-raises its exception here
+        # instead of swallowing it, so the finally below can do the one thing that actually
+        # works: cancel both.
+        done, _ = await asyncio.wait({read_task, write_task},
+                                     return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
 
     except WebSocketDisconnect:
-        # Step 5's job, deliberately not done here: unregister this queue, mark
-        # connected=False, keep the player in the roster (#L73), broadcast player_left. Worth
-        # knowing before then — gather does NOT cancel write(), so at this moment the write
-        # task is still parked on queue.get() holding a dead socket. unregister alone is
-        # therefore not enough, and step 5 wants the sibling cancel as well.
+        # The tidy half happens in the finally below, which runs for a clean leave_room just as
+        # happily as for a vanished tab. What this arm adds is only the distinction: the player
+        # left without saying so, so the roster keeps them with connected=False (#L73) and the
+        # round stops waiting on them — while a leave_room drops them out of the bus entirely.
         print("[ws] socket gone, seat", connection["player_id"] or "-")
+
+    finally:
+        write_task.cancel()
+        read_task.cancel()
+        pid = connection["player_id"]
+        code = connection["room_code"]
+        if pid is not None and code is not None:
+            ws.app.state.bus.unregister(code, pid)
+
+        if pid is not None and code in ws.app.state.room_queues:
+            ws.app.state.room_queues[code].put_nowait(PeerLeft(player_id=pid))
+        

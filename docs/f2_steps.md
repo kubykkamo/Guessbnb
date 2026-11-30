@@ -116,7 +116,7 @@ neither sees the other. If that fails, step 2 is correct; step 3 is the fix.
 
 ---
 
-## Step 3 — the write side: one queue per connection — **DONE 2026-11-29**, devlog `2026-11-29-03`. Registry is flat, so `broadcast` is process-wide, and the newcomer also receives its own `player_joined` — both deferred on purpose, marked in `bus.py`'s docstring; they go together when registration becomes room-scoped.
+## Step 3 — the write side: one queue per connection — **DONE 2026-11-29**, devlog `2026-11-29-03`. Registry is flat, so `broadcast` is process-wide, and the newcomer also receives its own `player_joined` — both deferred on purpose, marked in `bus.py`'s docstring; they go together when registration becomes room-scoped. **SUPERSEDED 2026-11-30:** the deferral's premise was *"step 3's check needs exactly one room"*, and `close_room` expired it — `write()` obeys `room_closed` by hanging up, so a process-wide broadcast let one host disconnect every client in the process (measured, devlog `2026-11-30-01`). The registry is now `(room_code, player_id) -> queue` and both deferred halves went together, as this note predicted.
 
 Keep a registry of `player_id -> asyncio.Queue` in `bus.py`, **not** in `Room`. After
 `handle()` returns its list of events, `encode()` each one and `put_nowait` it onto the
@@ -154,7 +154,7 @@ has no clock. That arm is F3's whole contribution.
 
 ---
 
-## Step 5 — leaving, dying, close codes
+## Step 5 — leaving, dying, close codes — **DONE 2026-11-30**, devlog `2026-11-30-01`. Two deviations recorded there. (1) The endpoint uses `asyncio.wait({read_task, write_task}, return_when=FIRST_COMPLETED)` + `task.result()`, not the `gather` below: `gather` waits for **both**, and a dead `read` left `write` parked on `queue.get()` holding a dead socket. #L48 bans gathering *across game logic*; these are still one connection's two halves. (2) `MAX_PLAYERS` counts *connected* players, not seats — with no TTL reaping until F4, counting seats made a churned room permanently unjoinable. The close-on-`room_closed` inside `write()` is also why the flat bus had to go: see step 3's superseded note.
 
 `WebSocketDisconnect` in a `finally:` → set `connected = False`, **leave the player in
 the roster** (#L73), broadcast `player_left`. Wire `leave_room` and `close_room`.
@@ -236,7 +236,10 @@ Two tabs open at once is the lobby test. `websockets` in Python is for later pha
 - [x] host sees `player_joined` — proven 2026-11-29 over two sockets: A received
       `player_joined guest` at `seq 4` without asking, same number on both sockets, room
       stream 1..4 with no gap and no duplicate
-- [ ] closing a connection yields `player_left`
+- [x] closing a connection yields `player_left` — proven 2026-11-30 against a live `uvicorn`: the
+      peer received `player_left` at `seq 5` after the other socket closed, with the player still
+      in the roster at `connected: false` (#L73). The same event arrives for a `leave_room`, whose
+      own socket then closes `1000 'left room'`
 - [x] `set_settings` from host changes city and rounds — `lobby_updated` seq 5 reached both
       sockets; the host's next change arrived as seq 6, so the stream stayed unbroken
 - [x] `set_settings` from non-host … returns `error` without crashing the game — the guest got
