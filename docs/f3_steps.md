@@ -27,10 +27,10 @@ existing functions alone.
   the message, `round_token` rejects a stale one (state.py #L163, #L219). The room does not know
   or care how the message arrives. That is the seam F3 slots into.
 
-**Still owed before step 1:** the weighted wildcard round (#L157, decision #L305). The docx says
-nothing about castles, so this is *do we want it*, not a requirement. Recommendation: no — draw
-uniformly inside `PRICE_BAND` for F3, and if the wildcard is wanted it is a one-function change in
-`selection.py` later, not a shape. Decide anyway, so `draw_listings` gets written once.
+**Also decided 2026-12-01, so step 1 can be written once:** **no wildcard round** (#L157, decision
+#L305). `draw_listings` draws uniformly inside `PRICE_BAND` and `selection.py` holds no weighting.
+That is a decision, not a gap: the docx never mentions castles, and putting the wildcard in later
+is one function in `selection.py` rather than a change of shape.
 
 ---
 
@@ -334,9 +334,9 @@ sending. And when in doubt, read the server's `<<` line: it prints the raw frame
       round 2 runs the full 30s, evaluation switches automatically, and final standings appear
       without clicking"*
 
-## One housekeeping question this file cannot answer
+## Language: English, project-wide
 
-#L248 lists *"Czech docstrings and comments in all new modules"* as intentionally preserved. F2's
-modules — `ws.py`, `bus.py`, `protocol.py`, and the tests — are in English. Three more modules are
-about to be written. Pick one policy before step 0 so `listing_public.py` is not the third style in
-the repository, and either fix the roadmap line or translate; either is fine, the drift is not.
+Decided 2026-12-01, and #L248 of the roadmap now says so. `listing_public.py`, `room.py`,
+`selection.py` and both test files are written in English, like F2's modules. Existing Czech
+comments elsewhere are translated when a file is opened for another reason, not in a sweep —
+a churn-only diff is its own kind of noise.

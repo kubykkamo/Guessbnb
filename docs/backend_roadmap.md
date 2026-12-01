@@ -245,7 +245,7 @@ Intentionally, to avoid surprises:
 | `ListingPublic` is a read model, not a table row | `models/__init__.py` will adjust `__all__` accordingly. |
 | We consciously **are not introducing** a `transaction()` unit-of-work wrapper over existing repositories | A deferred decision, not an oversight. We'll revisit once the game works. |
 
-Intentionally preserved: Czech docstrings and comments in all new modules, `Field(..., ge=/le=/max_length=, description=)` on every wire model, `conn: aiosqlite.Connection` as the first parameter of all new repository functions, `SELECT *` + `Model(**dict(row))` for reads, migration policy as a document in `schema.py`.
+Intentionally preserved: **English** docstrings and comments project-wide — decided 2026-12-01, superseding the Czech convention this line used to name; existing Czech comments get translated when a file is touched for another reason, not in a sweep, `Field(..., ge=/le=/max_length=, description=)` on every wire model, `conn: aiosqlite.Connection` as the first parameter of all new repository functions, `SELECT *` + `Model(**dict(row))` for reads, migration policy as a document in `schema.py`.
 
 ## Risks and open questions
 
@@ -302,7 +302,7 @@ Two dates set this: **7 Dec** for working code, **14–17 Dec** for being able t
 ### Decisions still owed, each before the phase that needs it
 
 1. **F3's timer — ANSWERED 2026-12-01: `loop.call_at`.** The alternative was `wait_for(queue.get(), timeout)` (#L52-61); the question was whether the room loop gets written twice, and it was not.
-2. **The weighted wildcard round** (#L157) — the docx says nothing about castles, so this is "do we want it", not a requirement. Answer before `selection.py`.
+2. **The weighted wildcard round — ANSWERED 2026-12-01: not for F3.** Draw uniformly inside `PRICE_BAND`; the docx says nothing about castles, so it was never a requirement. If it is ever wanted it is one function in `selection.py`, which is why saying no costs nothing.
 3. **Access token or ID token** (risk 3) — only if real verification is attempted after all.
 4. **What the client says when a socket dies with no replay behind it.** With `resume` reduced to a snapshot rejoin, a player who reconnects *without* a kept `player_id` hits `phase != LOBBY` and is refused outright — a hard lockout, not a message. There is no frontend yet, so this is a decision being made now, not a gap left for later: either the client keeps the `player_id` and rejoins, or it shows a plain "you are out of this game" screen. A spinner is the one wrong answer.
 5. **`DECISIONS.md` still needs the twin of every cut above**, the way the scoring deviation has one. A cut written only here reads as drift by December.
