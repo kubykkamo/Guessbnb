@@ -193,12 +193,12 @@ The riskiest part right away, while it's cheap to rewrite. **No WebSockets.**
 *Demo:* two `websocat` windows see each other in the same lobby via room code.
 *Acceptance:* host sees `player_joined`, closing connection yields `player_left`; `set_settings` from host changes city and rounds; from non-host or from host in `ROUND_OPEN` returns `error` without crashing the game; joining an already running room gets `4003`.
 
-### F3 — orchestrated real-time game
+### F3 — orchestrated real-time game — **stepped out 2026-12-01 into [f3_steps.md](f3_steps.md)**
 
 **Add:** `src/game/{room,selection}.py`, `src/models/listing_public.py`, `tests/test_game_flow.py`, `tests/test_no_price_leak.py` *(moved up from F4 — the first price crosses a socket in this phase, and `round_started.listing` is typed as a bare `dict` in `protocol.py`, which accepts anything)*
 **Change:** `src/repositories/listing_repository.py` (adding `draw_listings`, existing functions untouched)
 
-Actor loop with `loop.call_at` timer and `round_token` **(decide the timer mechanism before starting F2/step 4: #L52-61 waits with `wait_for(queue.get(), timeout)` and turns `TimeoutError` into `DeadlineReached`, this line says `loop.call_at`. Pick one — two mechanisms means two things minting `DeadlineReached`, which is the double-evaluation bug. F1's same-millisecond acceptance bullet is the net that catches it either way.)**. `start_game` → `draw_listings`, `round_started` / `submit_guess` / `guess_count` / `round_ended`, `ListingPublic`.
+Actor loop with `loop.call_at` timer and `round_token` **TIMER DECIDED 2026-12-01: `loop.call_at`, broken out into [f3_steps.md](f3_steps.md). Nothing else may mint `DeadlineReached` — no `wait_for` in the room loop, because two mechanisms means two things minting it, which is the double-evaluation bug. #L52-61's sketch is superseded on that point only; its idea, a deadline that arrives as a message, is what F3 is built on, and `call_at` serves it better when `next_round` shortens a round. F1's same-millisecond acceptance bullet stays the net.**. `start_game` → `draw_listings`, `round_started` / `submit_guess` / `guess_count` / `round_ended`, `ListingPublic`.
 
 *Demo:* a five-round game where round 1 closes after ~4s because everyone submitted, round 2 runs the full 30s, evaluation switches automatically, and final standings appear without clicking.
 *Acceptance:* **total SQL queries for the whole game = 2** (assert via a counting wrapper around the connection), no listing repeats within a game, late guess is rejected. Read the budget as a design constraint, not a test: photos live in their own table, so calling `list_photos` per round breaks it immediately — `draw_listings` has to return listings *with* their photos in one statement (a `ROW_NUMBER() OVER (PARTITION BY listing_id)` window query, not `ORDER BY RANDOM() LIMIT n`). `selection.py` is half SQL, and that is where this phase is hard.
@@ -301,7 +301,7 @@ Two dates set this: **7 Dec** for working code, **14–17 Dec** for being able t
 
 ### Decisions still owed, each before the phase that needs it
 
-1. **F3's timer** — `wait_for(queue.get(), timeout)` (#L52-61) or `loop.call_at` (F3's card). Must be picked before F2/step 4, or the room loop gets written twice.
+1. **F3's timer — ANSWERED 2026-12-01: `loop.call_at`.** The alternative was `wait_for(queue.get(), timeout)` (#L52-61); the question was whether the room loop gets written twice, and it was not.
 2. **The weighted wildcard round** (#L157) — the docx says nothing about castles, so this is "do we want it", not a requirement. Answer before `selection.py`.
 3. **Access token or ID token** (risk 3) — only if real verification is attempted after all.
 4. **What the client says when a socket dies with no replay behind it.** With `resume` reduced to a snapshot rejoin, a player who reconnects *without* a kept `player_id` hits `phase != LOBBY` and is refused outright — a hard lockout, not a message. There is no frontend yet, so this is a decision being made now, not a gap left for later: either the client keeps the `player_id` and rejoins, or it shows a plain "you are out of this game" screen. A spinner is the one wrong answer.
