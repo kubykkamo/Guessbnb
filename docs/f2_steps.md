@@ -169,7 +169,7 @@ bullet 2). **Commit:** `feat: F2/5 disconnect and close codes`
 
 ---
 
-## Step 6 — `test_ws_lobby.py`
+## Step 6 — `test_ws_lobby.py` — **DONE 2026-12-01** (every bullet covered except the by-hand demo, bullet 6), devlog `2026-12-01-01`. Three things this step added that the plan did not foresee. (1) **Two fixtures, not one:** `TestClient` in-process (one socket at a time — two overlapping contexts do not just ignore each other, exiting the second tears the first down) and a real `uvicorn` subprocess for anything with concurrent sockets, which is what the "check fan-out by hand" advice below became. `soak.py` was cut on 29 Nov, so that fixture is now the only concurrent-test infrastructure the project has. (2) **The `4003` paradox is retired** by forcing `room.phase` from inside the test — `TestClient` shares the app object, so the guard is testable even though nothing can reach `ROUND_OPEN` through the wire yet. (3) **`4004` is untestable in-process**, because it counts *connected* players and every closed `TestClient` socket leaves a `connected=False` ghost.
 
 Use Starlette's `TestClient`: `with client.websocket_connect("/ws") as ws:` gives
 `send_json` / `receive_json` and needs no event-loop ceremony. (`httpx` is already a
@@ -247,5 +247,12 @@ Two tabs open at once is the lobby test. `websockets` in Python is for later pha
       room answered the next host command normally. **The `or from host in ROUND_OPEN` half is
       deferred with the 4003 paradox below**: no F2 command can leave `LOBBY`, so that half is
       proven at `Room` level (`_require_phase`) until F3 makes the phase reachable.
-- [ ] joining an already running room gets `4003`
-- [ ] demo: two clients see each other in the same lobby via room code
+- [x] joining an already running room gets `4003` — `test_joining_a_running_room_is_refused_with_4003`:
+      the phase is forced from inside the test, the socket is accepted and then hung up on with
+      `4003 / "room already running"`, and the roster still holds only the host — refused **before**
+      seating anyone, the same rule `4004` obeys
+- [ ] demo: two clients see each other in the same lobby via room code — **owed by hand**, and only
+      by hand: `test_two_lobbies_do_not_share_a_roster` and
+      `test_closing_a_connection_announces_player_left` prove the server agreed with itself, which
+      is not the same claim as a person watching two lobbies agree. Part T has the console snippet;
+      start the server without `--reload`, two tabs, one room code

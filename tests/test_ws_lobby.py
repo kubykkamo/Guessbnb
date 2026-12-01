@@ -7,15 +7,19 @@ looks like a broken bus:
     client   in-process, one socket, may touch app.state
     live     subprocess uvicorn, many sockets, real fan-out
 
-The split of labour in this file, as agreed: the test arranges and acts, the helper module
-`tests/wsclient.py` asserts. So arrange lines are plain and act lines are one `send`; the
-asserts are calls that already know what a correct lobby looks like and fail in two seconds
-naming what they saw instead.
+The split of labour, as agreed: the test arranges and acts, the helper module
+`tests/wsclient.py` asserts. Arrange lines are plain, act lines are one `send`, and the asserts
+are calls that already know what a correct lobby looks like and fail in two seconds naming what
+they saw. The `client` half below was typed by the author; the `live` half was written to order
+on 2026-12-01 so F3 could start, which is worth knowing when reading it.
 """
+from contextlib import AsyncExitStack
 from pprint import pprint
+
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
+from src.config import MAX_PLAYERS
 from src.game.state import Phase
 from tests.wsclient import (assert_no_price_leak, connect, create_room, force_phase, join_room,
                             recv, recv_closed, recv_nothing, recv_type, send)
@@ -162,20 +166,180 @@ def test_set_settings_3x_seq_increases(client):
 
     assert seq2 == seq1 + 1
     assert seq2 == seq3 - 1
-#   live (sockets that are alive at the same moment, one loop)
-#     * room full -> close 4004. This CANNOT be done with `client` + monkeypatch, however
-#       tempting the one-line patch looks: 4004 now counts CONNECTED players (devlog
-#       2026-11-30-01), and every socket a TestClient test closes leaves a connected=False
-#       ghost behind, so an in-process test can never fill a room. Eleven live sockets it is —
-#       and monkeypatch would not reach a subprocess server anyway.
-#     * set_settings from the host reaches BOTH sockets with the SAME seq      # bullet 3
-#     * set_settings from a non-host -> error[NOT_HOST] on that socket only,
-#       peer gets recv_nothing, and the room still answers the host afterwards  # bullet 4
-#     * leave_room -> peer sees player_left, leaver's socket closes 1000
-#     * close_room by the host -> both sockets get room_closed and close; a room on another
-#       code receives recv_nothing and is unaffected                            # devlog -30
-#     * two rooms, same player names -> each lobby_updated carries only its own roster
-#
+
+
+    
+# --- the live half: sockets that are alive at the same moment ---------------------
+
+async def test_full_room_refuses_the_next_player_with_4004(live):
+    """Refusing someone is a CLOSE, not an error event: a WebSocket has no status codes, so the
+    only way to say "room full" and mean it is to accept the upgrade and hang up with a reason
+    (#L129, and step 5's "new idea"). Checked before seating anyone.
+
+    This one cannot be written against `client`, however tempting the one-line monkeypatch
+    looked: 4004 counts CONNECTED players (devlog `2026-11-30-01`), and every socket a TestClient
+    test closes leaves a `connected=False` ghost behind — so an in-process test can never fill a
+    room at all. Hence MAX_PLAYERS real sockets. A patch would not reach a subprocess either.
+    """
+    async with AsyncExitStack() as seats:
+        host = await seats.enter_async_context(connect(live))
+        code = await create_room(host, "host")
+        for i in range(MAX_PLAYERS - 1):
+            guest = await seats.enter_async_context(connect(live))
+            await join_room(guest, code, f"p{i}")
+
+        late = await seats.enter_async_context(connect(live))
+        await send(late, "join_room", code=code, display_name="one too many")
+
+        assert await recv_closed(late) == (4004, "room full")
+
+
+async def test_settings_from_the_host_reach_both_sockets_identically(live):
+    """Acceptance bullet 3. The equal `seq` is the real content of the test, not the city name:
+    one event, one number, two sockets. Two sockets reading 5 and 6 would mean the room emitted
+    twice — which is exactly what F4 counts as a duplicate (#L214).
+    """
+    async with connect(live) as host, connect(live) as guest:
+        code = await create_room(host, "host")
+        await join_room(guest, code, "guest")
+        await recv(host)                                   # player_joined, bullet 1
+
+        await send(host, "set_settings", city="Prague", rounds=5)
+        mine = await recv(host)
+        theirs = await recv(guest)
+
+        assert mine["t"] == theirs["t"] == "lobby_updated"
+        assert mine["seq"] == theirs["seq"], "fan-out reuses one event; two numbers = two emits"
+        assert mine["data"]["settings"]["city"] == "Prague"
+        assert mine["data"]["settings"]["rounds"] == 5
+        assert [p["display_name"] for p in mine["data"]["players"]] == ["host", "guest"]
+
+
+async def test_a_refusal_is_private_and_harmless(live):
+    """Acceptance bullet 4, both halves. "returns `error` without crashing the game" is two
+    claims: the peers see NOTHING (so a refusal cannot be used to spam someone's lobby), and the
+    room goes on working afterwards.
+    """
+    async with connect(live) as host, connect(live) as guest:
+        code = await create_room(host, "host")
+        await join_room(guest, code, "guest")
+        await recv(host)
+
+        await send(guest, "set_settings", city="Brno", rounds=3)
+
+        refused = await recv(guest)
+        assert refused["data"]["code"] == "NOT_HOST"
+        assert refused["seq"] == 0, "an error is not a room event, so #L94's counter must not move"
+        await recv_nothing(host)                           # and the socket stays open: no close
+
+        await send(host, "set_settings", city="Brno", rounds=3)
+        assert await recv_type(host) == "lobby_updated"    # the room is still alive
+        assert await recv_type(guest) == "lobby_updated"
+
+
+async def test_leave_room_announces_and_hangs_up(live):
+    """The tidy goodbye, as distinct from a vanished tab (tested above): the difference is who
+    ends up in the roster — `leave_room` drops out of the bus, a dead tab stays seated at
+    `connected=False` until F4's TTL reaps it (#L73). The roster half of that distinction is
+    invisible from outside the process, which is a fair argument for `client` tests existing.
+    """
+    async with connect(live) as host, connect(live) as guest:
+        code = await create_room(host, "host")
+        await join_room(guest, code, "guest")
+        await recv(host)
+
+        await send(guest, "leave_room")
+
+        assert await recv_closed(guest) == (1000, "left room")
+        left = await recv(host)
+        assert left["t"] == "player_left"
+        assert left["data"]["display_name"] == "guest"
+
+
+async def test_a_newcomer_is_not_announced_to_itself(live):
+    """`broadcast(..., exclude=)` is what devlog `2026-11-29-03` deferred and step 5's bus change
+    paid for. Worth its own test because the failure is invisible in the others: a client told
+    about its own arrival renders a phantom seat next to itself, and every other test here reads
+    the events it expects and never notices the extra one.
+    """
+    async with connect(live) as host, connect(live) as guest:
+        code = await create_room(host, "host")             # the creator is its own audience:
+        await recv_nothing(host)                           # room_joined already listed them
+
+        await join_room(guest, code, "guest")
+
+        await recv_nothing(guest)                          # nobody announces you to yourself
+        assert await recv_type(host) == "player_joined"    # ...but the peer is told
+
+
+async def test_close_room_ends_one_room_and_no_other(live):
+    """The bug measured on 30 Nov, kept dead. The bus used to be process-wide and `write()`
+    obeys `room_closed` by hanging up, so one host's close_room disconnected every client in the
+    process — including rooms that had nothing to do with it. The neighbour now has to see
+    nothing at all, and then still work.
+    """
+    async with AsyncExitStack() as stack:
+        a = await stack.enter_async_context(connect(live))
+        code_a = await create_room(a, "hostA")
+        ag = await stack.enter_async_context(connect(live))
+        await join_room(ag, code_a, "guestA")
+        await recv(a)                                      # hostA saw guestA arrive
+
+        b = await stack.enter_async_context(connect(live))
+        code_b = await create_room(b, "hostB")
+        bg = await stack.enter_async_context(connect(live))
+        await join_room(bg, code_b, "guestB")
+        await recv(b)
+
+        await send(a, "close_room")
+
+        assert (await recv(ag))["t"] == "room_closed"
+        assert await recv_closed(ag) == (1000, "closed_by_host")
+        assert (await recv(a))["t"] == "room_closed"       # the host asked for their own end too
+        assert await recv_closed(a) == (1000, "closed_by_host")
+
+        await recv_nothing(b)                              # the neighbour heard nothing
+        await recv_nothing(bg)
+
+        await send(b, "set_settings", city="Brno", rounds=7)
+        mine = await recv(b)
+        theirs = await recv(bg)
+        assert mine["data"]["settings"]["city"] == "Brno"
+        assert [p["display_name"] for p in mine["data"]["players"]] == ["hostB", "guestB"]
+        assert theirs["seq"] == mine["seq"]
+
+
+async def test_two_lobbies_do_not_share_a_roster(live):
+    """Same display names on both sides on purpose: a leak cannot hide behind different text, and
+    the comparison is on `player_id`, which the server minted and no client supplied.
+    """
+    async with AsyncExitStack() as stack:
+        a1 = await stack.enter_async_context(connect(live))
+        code_a = await create_room(a1, "alice")
+        a2 = await stack.enter_async_context(connect(live))
+        joined_a = await join_room(a2, code_a, "bob")
+        await recv(a1)                                     # player_joined: a1 saw bob arrive
+
+        b1 = await stack.enter_async_context(connect(live))
+        code_b = await create_room(b1, "alice")
+        b2 = await stack.enter_async_context(connect(live))
+        joined_b = await join_room(b2, code_b, "bob")
+        await recv(b1)                                     # the same, in the other lobby
+
+        ids_a = {p["player_id"] for p in joined_a["data"]["room_state"]["players"]}
+        ids_b = {p["player_id"] for p in joined_b["data"]["room_state"]["players"]}
+        assert code_a != code_b and not (ids_a & ids_b), "the two rooms share seats somehow"
+
+        await send(a1, "set_settings", city="Prague", rounds=5)
+        updated = await recv(a1)
+        await recv(a2)                                     # same event, peer's copy
+
+        seen = {p["player_id"] for p in updated["data"]["players"]}
+        assert seen == ids_a, f"room A's lobby carried {seen - ids_a} from elsewhere"
+        await recv_nothing(b1)
+        await recv_nothing(b2)
+
+
 #   by hand, not here
 #     * bullet 6, the two-browser-tab demo at #L193 — a test can prove the server agreed, not
 #       that a human saw two lobbies agree.
