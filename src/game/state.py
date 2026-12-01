@@ -6,8 +6,15 @@ from typing import Protocol
 
 from src.config import REVEAL_SECONDS, ROUND_SECONDS
 from src.game.scoring import error_pct, points
+from src.models import Listing, Photo
 
-rooms = []
+# F1 carried its own three-field `Listing(id, city, price)`, which was all a scoring test needed.
+# It could not feed `round_started`, whose payload is a whole listing plus its photos (#L118), and
+# widening it into a copy of src/models/listing.py would mean two types drifting apart by hand. So
+# the room holds the real model — price included, deliberately: the answer to the round lives in
+# the state and nowhere else, and `_wire` in ws.py is what turns it into a `ListingPublic` on the
+# way out (F1's rule that state knows nothing about sockets still holds; a pydantic model is not a
+# socket). See the devlog entry for 2026-12-01 and F3's `Change:` line on the roadmap (#L199).
 
 class Phase(Enum):
     LOBBY = "LOBBY"
@@ -22,11 +29,11 @@ class Clock(Protocol):
     def now(self) -> int:
         """Epoch milliseconds."""
 
-@dataclass
-class Listing:
-    id: int
-    city: str
-    price: int
+# One flat as the game is handed it: the model with its price, and the photos that must travel
+# with it. A pair rather than two parallel lists so a round cannot be dealt a listing whose gallery
+# belongs to another listing, and so `_open_round` emits both halves of what it was given.
+Drawn = tuple[Listing, list[Photo]]
+
 
 @dataclass
 class Player:
@@ -46,7 +53,7 @@ class SetSettings:
 @dataclass(frozen=True)
 class StartGame:
     player_id: str
-    listings: list[Listing]      # drawn up-front by the caller (#L156) - never by handle()
+    listings: list[Drawn]        # drawn up-front by the caller (#L156) - never by handle()
 
 @dataclass(frozen=True)
 class SubmitGuess:
@@ -130,8 +137,9 @@ class Room:
     round_token: int = 0
     deadline_ms: int | None = None
     listing: Listing | None = None
+    photos: list[Photo] = field(default_factory=list)   # of the current round, dealt with the listing
     guesses: dict[str, int] = field(default_factory=dict)
-    draw: list[Listing] = field(default_factory=list)
+    draw: list[Drawn] = field(default_factory=list)
 
     async def handle(self, cmd) -> list:
         """Command -> events. Never touches the DB, the socket or a real clock."""
@@ -208,12 +216,12 @@ class Room:
     def _open_round(self) -> list:
         self.round_no += 1
         self.round_token += 1              # a counter, so tests can send an old one
-        self.listing = self.draw[self.round_no - 1]
+        self.listing, self.photos = self.draw[self.round_no - 1]   # one pair, both halves
         self.guesses = {}
         self.phase = Phase.ROUND_OPEN
         self.deadline_ms = self.clock.now() + ROUND_SECONDS * 1000
         return [RoundStarted(self.round_no, self.rounds_total, self.round_token,
-                             self.listing, [], self.deadline_ms)]
+                             self.listing, self.photos, self.deadline_ms)]
 
     def _submit_guess(self, player_id: str, token: int, price: int) -> list:
         if token != self.round_token:

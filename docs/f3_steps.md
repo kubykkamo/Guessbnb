@@ -122,6 +122,16 @@ touch it, #L260): five Prague listings, each with exactly one `image_url`, all p
 step 8.
 **Commit:** `feat: F3/1 the batch draw`
 
+> **Done 2026-12-01, and it moved the state.** `draw_listings` returns
+> `(Listing, list[Photo])` pairs — one statement, photos attached — and `selection.py` adds the
+> policy on top: uniform inside `PRICE_BAND`, and a refusal rather than a padded draw when the city
+> cannot supply `rounds`. Carrying those pairs to `start_game` turned out to need `state.py`
+> changes this card never listed (see the roadmap's #L199): F1's three-field `Listing` cannot feed
+> `round_started`, and `_open_round` had been emitting `[]` for the gallery. Covered by
+> `tests/test_draw_listings.py` (11) and
+> `test_a_round_carries_its_listing_and_its_gallery`. What is *not* done: the refusal is a bare
+> `ValueError`, which nothing can catch narrowly — see step 4.
+
 ## Step 2 — move the room loop into `src/game/room.py` (no new behaviour)
 
 **Add:** `src/game/room.py`, and this is the card's `room.py` (#L198): the actor that owns a
@@ -166,8 +176,14 @@ with `next_round` sent at second 3 and confirm no second evaluation 27 s later.
 
 **Change:** `src/api/ws.py` — a real `case CmdStartGame` instead of `NOT_YET`, host-guarded by
 `state.py` (do not re-check it here), calling `draw_listings` through `selection.py`, then the
-`room_loop`/`_wire` mapping for `GameStarted` and `RoundStarted` — the listing goes out as
-`ListingPublic(...).model_dump()`, and `photos` as the URL list, nothing else.
+`room_loop`/`_wire` mapping for `GameStarted` and `RoundStarted`. `RoundStarted` now arrives with
+`(listing, photos)` already paired by the draw, and this is the one place the secret is dropped:
+`ListingPublic(**listing.model_dump(exclude={"price"}))`. It is a standalone model, not
+`ListingCreate` minus `price` as #L155 worded it, and it *keeps* `id` — so the whole listing dumps
+in and only the price is named away. Each `Photo` becomes `{"image_url": ..., "display_order": ...}`,
+which is what tells the client which picture is the cover. `select_game_listings`'s `ValueError` also needs a home here:
+a named `NotEnoughListings` so `ws.py` answers `error[NOT_ENOUGH_LISTINGS]` and keeps the socket
+open, instead of a raise escaping `read()` and killing the connection mid-request.
 
 **New idea:** `round_started` is the first frame in the project that carries a secret's *neighbour*.
 Everything before it was rosters and settings. From here, `_wire` is a redaction boundary in earnest,

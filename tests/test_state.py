@@ -1,12 +1,33 @@
+import itertools
 from pprint import pprint
-from src.game.state import SubmitGuess, RoundEnded, RoundStarted, StartGame, Listing, DeadlineReached, \
+from src.game.state import SubmitGuess, RoundEnded, RoundStarted, StartGame, DeadlineReached, \
     GameFinished, Phase, SetSettings, NextRound
+from src.models import Listing, Photo
+
+_ids = itertools.count(1)
+
+
+def drawn_listing(price, city="Brno", photos=2):
+    """One flat the way `start_game` now takes it: `(Listing, [Photo])`.
+
+    F1 built `Listing(id, city, price)` by hand and that was enough to score a round. It is not
+    enough to *show* one — `round_started` carries a whole listing plus its gallery (#L118) — so the
+    room holds the real model and the tests build a whole one. Everything but the price below is
+    filler, and filler worth having: it is what proves the pair arrives intact on both sides.
+    """
+    n = next(_ids)
+    listing = Listing(id=n, external_id=f"test-{n}", city=city, country="Czechia",
+                      name=f"flat {n}", property_type="Entire rental unit",
+                      room_type="Entire home/apt", accommodates=2, price=price)
+    gallery = [Photo(id=1000 + n, listing_id=n, image_url=f"https://r2.test/{n}/{i}.jpg",
+                     display_order=i) for i in range(1, photos + 1)]
+    return listing, gallery
 
 
 async def test_two_players_submit_ends_round(room_with_two_players):
     room = room_with_two_players
 
-    dummy_listings = [Listing(id="1", city="Brno", price=1700)]
+    dummy_listings = [drawn_listing(1700, "Brno")]
 
     await room.handle(StartGame(player_id="p1", listings=dummy_listings))
 
@@ -36,8 +57,8 @@ async def test_only_one_of_two_submits_round_ends(room_with_two_players):
 
     # two listings, so the reveal timer at the end can open round 2 instead of
     # running out of drawn ones
-    dummy_listings = [Listing(id="1", city="Brno", price=1700),
-                      Listing(id="2", city="Brno", price=2400)]
+    dummy_listings = [drawn_listing(1700, "Brno"),
+                      drawn_listing(2400, "Brno")]
 
     await room.handle(StartGame(player_id="p1", listings=dummy_listings))
 
@@ -70,8 +91,8 @@ async def test_only_one_of_two_submits_round_ends(room_with_two_players):
 async def test_old_guess_doesnt_change_score_stale_round(room_with_two_players):
     room = room_with_two_players
 
-    dummy_listings = [Listing(id="1", city="Brno", price=1700),
-                      Listing(id="2", city="Brno", price=2400)]
+    dummy_listings = [drawn_listing(1700, "Brno"),
+                      drawn_listing(2400, "Brno")]
 
     await room.handle(StartGame(player_id="p1", listings=dummy_listings))
 
@@ -99,7 +120,7 @@ async def test_old_guess_doesnt_change_score_stale_round(room_with_two_players):
 async def test_second_start_equals_invalid_state(room_with_two_players):
     room = room_with_two_players
 
-    dummy_listings = [Listing(id="1", city="Brno", price=1700)]
+    dummy_listings = [drawn_listing(1700, "Brno")]
 
     await room.handle(StartGame(player_id="p1", listings=dummy_listings))
 
@@ -110,8 +131,8 @@ async def test_second_start_equals_invalid_state(room_with_two_players):
 async def test_guess_at_deadline_instant_evaluates_once(room_with_two_players):
     room = room_with_two_players
 
-    dummy_listings = [Listing(id="1", city="Brno", price=1700),
-                          Listing(id="2", city="Brno", price=2400)]
+    dummy_listings = [drawn_listing(1700, "Brno"),
+                          drawn_listing(2400, "Brno")]
     
     await room.handle(StartGame(player_id="p1", listings=dummy_listings))
 
@@ -149,9 +170,9 @@ async def test_full_game_reaches_game_over(room_with_two_players):
     """
     room = room_with_two_players
 
-    dummy_listings = [Listing(id="1", city="Brno", price=1700),
-                              Listing(id="2", city="Brno", price=2400),
-                              Listing(id="3", city="Brno", price=2100)]
+    dummy_listings = [drawn_listing(1700, "Brno"),
+                              drawn_listing(2400, "Brno"),
+                              drawn_listing(2100, "Brno")]
 
     await room.handle(SetSettings(player_id="p1", city="Brno", rounds=3))
 
@@ -209,9 +230,9 @@ async def test_stale_deadline_is_discarded(room_with_two_players):
 
     token = room.round_token
     
-    dummy_listings = [Listing(id="1", city="Brno", price=1700),
-                                  Listing(id="2", city="Brno", price=2400),
-                                  Listing(id="3", city="Brno", price=2100)]
+    dummy_listings = [drawn_listing(1700, "Brno"),
+                                  drawn_listing(2400, "Brno"),
+                                  drawn_listing(2100, "Brno")]
     
     await room.handle(StartGame(player_id="p1", listings=dummy_listings))
     round1_token = room.round_token  # až po startu 1. kola
@@ -243,9 +264,9 @@ async def test_guard_precedence(room_with_two_players):
     thing that regressed, not the individual codes.
     """
     room = room_with_two_players
-    dummy_listings = [Listing(id="1", city="Brno", price=1700),
-                                      Listing(id="2", city="Brno", price=2400),
-                                      Listing(id="3", city="Brno", price=2100)]
+    dummy_listings = [drawn_listing(1700, "Brno"),
+                                      drawn_listing(2400, "Brno"),
+                                      drawn_listing(2100, "Brno")]
 
     # ACT 1 - p2 (seated, not host) sends set_settings while still in LOBBY -> `in_lobby`
     in_lobby = await room.handle(SetSettings(player_id="p2", city="Brno",  rounds=3))
@@ -261,5 +282,37 @@ async def test_guard_precedence(room_with_two_players):
     assert room.players["p2"].score == 0
 
     # MUTATION - name the one line in state.py that, changed, turns this red.
+
+
+async def test_a_round_carries_its_listing_and_its_gallery(room_with_two_players):
+    """Why the draw is a list of PAIRS and not two parallel lists.
+
+    Until 2026-12-01 `_open_round` emitted a literal `[]` where the photos go, and nothing noticed
+    because no test looked. A listing and its gallery travel together or they arrive mismatched:
+    round 2 showing round 1's bathroom is not a crash, it is a wrong game.
+    """
+    room = room_with_two_players
+    draw = [drawn_listing(1700, photos=3), drawn_listing(2400, photos=1)]
+
+    events = await room.handle(StartGame(player_id="p1", listings=draw))
+
+    started = events[-1]
+    assert isinstance(started, RoundStarted)
+    assert started.listing is draw[0][0], "round 1 was dealt a listing nobody drew"
+    assert started.photos == draw[0][1], "the gallery did not travel with its listing"
+    assert [p.display_order for p in started.photos] == [1, 2, 3]
+    assert room.photos is started.photos                       # the room knows the current round's
+
+    await room.handle(SubmitGuess(player_id="p1", round=room.round_token, price=1700))
+    await room.handle(SubmitGuess(player_id="p2", round=room.round_token, price=1700))
+    second = (await room.handle(NextRound(player_id="p1")))[-1]
+
+    assert isinstance(second, RoundStarted) and second.round_no == 2
+    assert second.listing is draw[1][0] and len(second.photos) == 1, "round 2 inherited round 1's flat"
+
+    # The price is in the state and stays there: scoring needs it, and `ListingPublic` is what
+    # removes it on the way to a socket (step 0). A test that asserts the secret EXISTS is as
+    # important as the one that asserts it is absent, or someone "fixes" this by dropping it here.
+    assert started.listing.price == 1700
 
 
