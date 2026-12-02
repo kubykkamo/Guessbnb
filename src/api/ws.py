@@ -21,11 +21,9 @@ Still absent, each owed to a step that is named rather than guessed at:
 
 import asyncio
 import secrets
-import time
 import uuid
-import traceback
 
-
+from src.game.room import RoomActor, SystemClock
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from src.game.bus import InProcessBus
 from src.config import CODE_ALPHABET, ROOM_CODE_LENGTH, MAX_PLAYERS
@@ -45,21 +43,15 @@ _CODE_RETRIES = 10    # picked. 32^6 codes makes exhaustion unreachable; the bou
                       # stops the loop hanging if the registry is ever wrong.
 
 
-class _SystemClock:
-    """Epoch-ms clock for real Rooms — the production twin of conftest.py's FakeClock.
-
-    Room requires one (state.py #L116) and until now only the tests had one. Inert in F2:
-    nothing in LOBBY reads it, because deadline_ms stays None until a round opens. Moves
-    to src/game/room.py in F3, next to the actor that reads it.
-    """
-
-    def now(self) -> int:
-        return int(time.time() * 1000)
 
 
 # --- pure helpers: module level on purpose, so step 4's room task and step 6's tests can
 # --- reach them without a socket
 # -------------------------------------------------------------------------------------
+
+
+
+
 
 def _new_code(rooms: dict) -> str | None:
     """A free room code, retried on collision. CODE_ALPHABET says nothing about
@@ -188,10 +180,10 @@ def _send_to_room(ws, room: Room, cmd) -> bool:
     a `room` reference to a room that no longer exists. Letting that raise KeyError would kill
     read() mid-request and take the socket down with it.
     """
-    target = ws.app.state.room_queues.get(room.room_code)
+    target = ws.app.state.actors.get(room.room_code)
     if target is None:
         return False
-    target.put_nowait(cmd)
+    target.submit(cmd)
     return True
 
 
@@ -244,7 +236,6 @@ async def read(ws: WebSocket, connection: dict) -> None:
     while True:
         raw = await ws.receive_text()
         print("<<", raw)                          # socket bugs are ordering bugs
-
         match decode_command(raw):
 
             # too broken to route. Answer and stay open — decode never raises.
@@ -257,24 +248,30 @@ async def read(ws: WebSocket, connection: dict) -> None:
                 elif (code := _new_code(ws.app.state.rooms)) is None:
                     q.put_nowait(_refuse("CODE_UNAVAILABLE", "no free code after retries"))
                 else:
-                    room = Room(room_code=code, clock=_SystemClock())
-                    ws.app.state.rooms[code] = room          # the registry, not the DB
+                    room = Room(room_code=code, clock=SystemClock())
+                    ws.app.state.rooms[code] = room
+
                     me = _seat(room, d.display_name, host=True)
-                    # registered BEFORE the first put: a queue registered after the first
-                    # send is not listening yet and misses its own room_joined.
+
                     ws.app.state.bus.register(code, me.player_id, q)
-                    ws.app.state.room_queues[code] = asyncio.Queue()
-                    ws.app.state.room_tasks[code] = asyncio.create_task(
-                        room_loop(ws.app, room, ws.app.state.room_queues[code]))
+
+                    actor = RoomActor(
+                        room,
+                        lambda cmd, events: publish(ws.app, room, cmd, events)
+                    )
+                    ws.app.state.actors[code] = actor
+                    actor.start()
+
                     connection["player_id"] = me.player_id
                     connection["room_code"] = room.room_code
-                    q.put_nowait(_joined(ws.app, room, me))
-                    # nobody to tell yet — the creator is the only seat, and excluded below
-                    # because room_joined already listed them. This is a no-op today and correct
-                    # the moment a second room exists.
-                    ws.app.state.bus.broadcast(code, _player_joined(ws.app, room, me),
-                                               exclude=me.player_id)
 
+                    q.put_nowait(_joined(ws.app, room, me))
+
+                    ws.app.state.bus.broadcast(
+                        code,
+                        _player_joined(ws.app, room, me),
+                        exclude=me.player_id
+                    )
             case CmdJoinRoom(data=d):
                 # code looked up exactly as typed — no strip, no case-folding. Decided
                 # and left open on 28 Nov, see devlog 2026-11-28-01.
@@ -310,13 +307,13 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     # announced them, and a client that receives its own arrival renders a
                     # phantom. Both halves of devlog 2026-11-29-03's deferred pair, done here.
                     ws.app.state.bus.broadcast(room.room_code, _player_joined(ws.app, room, me),
-                                               exclude=me.player_id)
+                                            exclude=me.player_id)
             
             case CmdSetSettings(data=d):
                 if room is None:
                     q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
                 elif not _send_to_room(ws, room, SetSettings(player_id=me.player_id,
-                                                             city=d.city, rounds=d.rounds)):
+                                                            city=d.city, rounds=d.rounds)):
                     await _room_gone(ws, q)
                     return
 
@@ -327,6 +324,8 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     ws.app.state.bus.unregister(room.room_code, me.player_id)
                     # ignored if the room is already closed — there is nobody left to tell
                     _send_to_room(ws, room, PeerLeft(player_id=me.player_id))
+
+                    
                     await ws.close(code=1000, reason="left room")
                     q.put_nowait(None)
                     return
@@ -342,15 +341,17 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     ws.app.state.bus.broadcast(code, EvtRoomClosed(
                         seq=_next_seq(ws.app, code),
                         data=RoomClosedPayload(reason="closed_by_host")))
-                    task = ws.app.state.room_tasks.pop(code, None)
-                    if task is not None:
-                        task.cancel()
+                    
+                    actor = ws.app.state.actors.pop(code, None)
+                    if actor is not None:
+                        actor.stop()
+
                     ws.app.state.rooms.pop(code, None)
-                    ws.app.state.room_queues.pop(code, None)
+                    
                     ws.app.state.seqs.pop(code, None)
                     
 
-                                                                                                                               
+                                                                                                                            
             # Everything left on the wire belongs to a later phase, and is told so rather than
             # going quietly: start_game, submit_guess, next_round and their timer are F3, resume
             # is F4's reduced rejoin, token_refresh is F5's seat upgrade.
@@ -358,24 +359,20 @@ async def read(ws: WebSocket, connection: dict) -> None:
                 q.put_nowait(_refuse(
                     "NOT_YET", f"{type(later).__name__} is wired in a later step"))
 
+async def publish(app, room: Room, cmd, events) -> None:
 
-async def room_loop(app, room: Room, queue: asyncio.Queue) -> None:
-    while True:
-        cmd = await queue.get()
-        try:
-            events = await room.handle(cmd)
-            for evt in events:
-                wire_evt = _wire(app, room, evt)
-                if wire_evt is None:
-                    continue
-                if isinstance(wire_evt, EvtError):
-                    # a refusal is private: F2's acceptance turns on the peer seeing nothing
-                    app.state.bus.send(room.room_code, cmd.player_id, wire_evt)
-                else:
-                    app.state.bus.broadcast(room.room_code, wire_evt)
-        except Exception:
-            traceback.print_exc()
-            
+    for evt in events:
+        wire_evt = _wire(app, room, evt)
+        if wire_evt is None:
+            continue
+        if isinstance(wire_evt, EvtError):
+            # a refusal is private: F2's acceptance turns on the peer seeing nothing
+            app.state.bus.send(room.room_code, cmd.player_id, wire_evt)
+        else:
+            app.state.bus.broadcast(room.room_code, wire_evt)
+
+
+
                     
 
 # --- the endpoint --------------------------------------------------------------------
@@ -419,6 +416,5 @@ async def ws_endpoint(ws: WebSocket) -> None:
         if pid is not None and code is not None:
             ws.app.state.bus.unregister(code, pid)
 
-        if pid is not None and code in ws.app.state.room_queues:
-            ws.app.state.room_queues[code].put_nowait(PeerLeft(player_id=pid))
-        
+        if pid is not None and code in ws.app.state.actors:
+            ws.app.state.actors[code].submit(PeerLeft(player_id=pid))

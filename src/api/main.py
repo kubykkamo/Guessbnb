@@ -16,8 +16,7 @@ async def lifespan(app: FastAPI):
     app.state.bus = InProcessBus()
     app.state.rooms = {}
     app.state.seqs = {}   # room_code -> last event number (#L94); see api/ws.py _next_seq
-    app.state.room_queues = {}
-    app.state.room_tasks = {}
+    app.state.actors = {}
     
     try:
         yield
