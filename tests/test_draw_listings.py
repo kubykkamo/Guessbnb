@@ -1,4 +1,5 @@
-"""`draw_listings` — one statement, listings drawn not photos, nothing mixed up. F3 step 1.
+"""`draw_listings` and the policy on top of it — one statement, listings drawn not photos,
+and a city that cannot host the game refusing by name. F3 steps 1 and 4.
 
 An in-memory DB only. `data/` is gitignored (#L260), so no test may open the live file, and
 `db.connect(":memory:")` runs `schema.py` for free — which is also why the fixtures here use the
@@ -16,6 +17,7 @@ import itertools
 import pytest
 
 from src.config import PRICE_BAND
+from src.game.selection import NotEnoughListings, select_game_listings
 from src.models import Listing, Photo
 from src.repositories.db import connect
 from src.repositories.listing_repository import draw_listings
@@ -218,3 +220,56 @@ async def test_the_repository_returns_models_and_keeps_the_price(db):
     assert isinstance(listing, Listing) and listing.id == listing_id and listing.price == 7420.0
     assert len(photos) == 1 and isinstance(photos[0], Photo)
     assert photos[0].id > 0 and photos[0].listing_id == listing_id
+
+
+# --- the policy on top of the query: selection.py (step 4) ---------------------------
+
+async def test_a_city_too_small_refuses_by_name(db):
+    """`draw_listings` reports the truth, `select_game_listings` decides (#L156). The NAME is the
+    thing under test: `ws.py` answers `error[NOT_ENOUGH_LISTINGS]` and keeps the socket open, and
+    it can only do that if the refusal is a class of its own. A bare `ValueError` — what this was
+    until step 4 — forces the caller into `except Exception`, which is the thing that would swallow
+    a genuine bug along with it."""
+    await add_listing(db)
+    await add_listing(db)
+
+    with pytest.raises(NotEnoughListings) as refused:
+        await select_game_listings(db, city="Prague", rounds=3)
+
+    # ws.py forwards str(exc) straight to the client, so the sentence is a user-facing string
+    assert "Prague" in str(refused.value)
+    assert "needed 3, got 2" in str(refused.value)
+
+
+async def test_the_band_is_selections_choice_not_the_callers(db):
+    """`PRICE_BAND` is supplied here, from config, and no caller can widen it — "n random listings
+    for one game" is a rule about the game, which is why the card puts this file between the socket
+    and the repository. Out-of-band listings must not count towards `rounds`, or a city with two
+    playable flats and eight castles would look big enough to host five rounds."""
+    for _ in range(2):
+        await add_listing(db, price=PRICE_BAND[0] - 1)          # too cheap to be a night away
+    for _ in range(3):
+        await add_listing(db)
+
+    drawn = await select_game_listings(db, city="Prague", rounds=3)
+    assert all(PRICE_BAND[0] <= listing.price <= PRICE_BAND[1] for listing, _ in drawn)
+
+    with pytest.raises(NotEnoughListings):
+        await select_game_listings(db, city="Prague", rounds=4)     # three playable, not four
+
+
+async def test_exactly_rounds_pairs_come_back_ready_to_deal(db):
+    """What `StartGame.listings` receives, in one line: `rounds` pairs of (Listing, gallery). Not a
+    padded list — a short city must refuse rather than repeat, because round 3 of a padded draw is
+    somebody else's flat with a price the room already saw — and not a list of listings whose
+    galleries were dropped inside the policy layer."""
+    for _ in range(5):
+        await add_listing(db, photos=["https://r2.test/s/1.jpg", "https://r2.test/s/2.jpg"])
+
+    drawn = await select_game_listings(db, city="Prague", rounds=3)
+
+    assert len(drawn) == 3, f"got {len(drawn)}: the policy changed the size of the game"
+    assert len({listing.id for listing, _ in drawn}) == 3, "a listing repeats within one game"
+    assert all(isinstance(listing, Listing) for listing, _ in drawn)
+    assert all(len(photos) == 2 and all(isinstance(p, Photo) for p in photos)
+               for _, photos in drawn), "the gallery did not survive the policy layer"

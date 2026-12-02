@@ -51,6 +51,7 @@ class RoomActor:
         if self.task is not None:
             self.task.cancel()
 
+
     def submit(self, cmd) -> None:
         """The only way in. Never call `room.handle()` from anywhere else — that is the whole
         point of the actor, and the reason F2's endpoint writes were a debt."""

@@ -6,7 +6,8 @@ from src.game.state import Drawn
 from src.repositories.listing_repository import draw_listings
 from src.config import PRICE_BAND
 
-
+class NotEnoughListings(Exception):
+    """The city cannot supply enough listings inside PRICE_BAND."""
 
 async def select_game_listings(
     conn: aiosqlite.Connection,
@@ -30,7 +31,7 @@ async def select_game_listings(
     """
     drawn = await draw_listings(conn, city=city, count=rounds, price_band=PRICE_BAND)
     if len(drawn) < rounds:
-        raise ValueError(
+        raise NotEnoughListings(
             f"Not enough listings in '{city}' within {PRICE_BAND}: "
             f"needed {rounds}, got {len(drawn)}"
         )

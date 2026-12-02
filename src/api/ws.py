@@ -28,14 +28,17 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from src.game.bus import InProcessBus
 from src.config import CODE_ALPHABET, ROOM_CODE_LENGTH, MAX_PLAYERS
 from src.game.protocol import (
-    CmdCreateRoom, CmdJoinRoom, CmdSetSettings,
+    CmdCreateRoom, CmdJoinRoom, CmdSetSettings, CmdStartGame,
     EvtError, EvtPlayerJoined, EvtRoomJoined, 
     ErrorPayload, PlayerPayload, EvtLobbyUpdated, 
     LobbyUpdatedPayload, RoomJoinedPayload, YouPayload, CmdLeaveRoom, CmdCloseRoom,
-    decode_command, encode, EvtPlayerLeft, EvtRoomClosed, RoomClosedPayload
+    decode_command, encode, EvtPlayerLeft, EvtRoomClosed, RoomClosedPayload,
+    EvtGameStarted, GameStartedPayload, EvtRoundStarted, RoundStartedPayload
 )
-from src.game.state import (Phase, Player, Room, SetSettings, 
-LobbyUpdated, Error, PeerLeft, PlayerLeft)
+from src.game.selection import NotEnoughListings, select_game_listings
+from src.game.state import (GameStarted, Phase, Player, Room, RoundStarted, SetSettings, 
+LobbyUpdated, Error, PeerLeft, PlayerLeft, StartGame)
+from src.models.listing_public import ListingPublic
 
 router = APIRouter()
 
@@ -168,7 +171,27 @@ def _wire(app, room, event):            # state.py event -> wire model, the #L24
         case PlayerLeft(player_id=pid, display_name=dn):
             return EvtPlayerLeft(seq=_next_seq(app, room.room_code),
                                  data=PlayerPayload(player_id=pid,display_name=dn))
-        
+        case GameStarted(rounds_total=rt, city=city):
+            return EvtGameStarted(seq=_next_seq(app, room.room_code),
+                                  data=GameStartedPayload(rounds_total=rt, city=city))
+
+        case RoundStarted():
+            # The one place the secret is dropped, so it is the one place worth over-explaining.
+            # ListingPublic has no price FIELD, which is why `exclude` is belt-and-braces rather
+            # than the mechanism — and EvtRoundStarted around it is not decoration: protocol.py
+            # types `listing` as a bare dict (trap 4), so this construction plus step 8's test is
+            # the entire wall between a renamed field and a leaked answer.
+            public = ListingPublic(**event.listing.model_dump(exclude={"price"}))
+            return EvtRoundStarted(
+                seq=_next_seq(app, room.room_code),
+                data=RoundStartedPayload(
+                    round_no=event.round_no,        # the number …
+                    round=event.round,              # … and the token. Equal only in round 1 (#L7)
+                    rounds_total=event.rounds_total,
+                    listing=public.model_dump(),
+                    photos=[{"image_url": p.image_url, "display_order": p.display_order}
+                            for p in event.photos],  # display_order is what says which is the cover
+                    deadline_ms=event.deadline_ms))
         case _ as unknown:
             print(f"[ws] unmapped event: {type(unknown).__name__}")
             return None
@@ -350,8 +373,31 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     
                     ws.app.state.seqs.pop(code, None)
                     
-
-                                                                                                                            
+            case CmdStartGame():
+                if room is None:
+                    q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
+                else:
+                    try:
+                        # conn, not db: main.py's lifespan names it conn (and every repository
+                        # takes it positionally). The host guard is state.py's job, not ours —
+                        # which means a guest pressing start really does spend one query here.
+                        # That is the card's ordering (#L199: do not re-check), so it is noted,
+                        # not fixed: the budget in #L204 counts a game, not an intrusion.
+                        drawn = await select_game_listings(
+                            ws.app.state.conn,
+                            city=room.city,
+                            rounds=room.rounds_total,
+                        )
+                    except NotEnoughListings as exc:
+                        q.put_nowait(_refuse("NOT_ENOUGH_LISTINGS", str(exc)))
+                    else:
+                        _send_to_room(
+                            ws,
+                            room,
+                            StartGame(player_id=me.player_id, listings=drawn),
+                        )
+                    
+                                                                    
             # Everything left on the wire belongs to a later phase, and is told so rather than
             # going quietly: start_game, submit_guess, next_round and their timer are F3, resume
             # is F4's reduced rejoin, token_refresh is F5's seat upgrade.
