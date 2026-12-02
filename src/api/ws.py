@@ -33,11 +33,14 @@ from src.game.protocol import (
     ErrorPayload, PlayerPayload, EvtLobbyUpdated, 
     LobbyUpdatedPayload, RoomJoinedPayload, YouPayload, CmdLeaveRoom, CmdCloseRoom,
     decode_command, encode, EvtPlayerLeft, EvtRoomClosed, RoomClosedPayload,
-    EvtGameStarted, GameStartedPayload, EvtRoundStarted, RoundStartedPayload
+    EvtGameStarted, GameStartedPayload, EvtRoundStarted, RoundStartedPayload,
+    CmdSubmitGuess, EvtGuessAck, GuessAckPayload, EvtGuessCount, GuessCountPayload,
+    EvtRoundEnded, RoundEndedPayload
 )
 from src.game.selection import NotEnoughListings, select_game_listings
-from src.game.state import (GameStarted, Phase, Player, Room, RoundStarted, SetSettings, 
-LobbyUpdated, Error, PeerLeft, PlayerLeft, StartGame)
+from src.game.state import (GameStarted, GuessAck, GuessCount, Phase, Player, Room, RoundEnded,
+                            RoundStarted, SetSettings, LobbyUpdated, Error, PeerLeft, PlayerLeft,
+                            StartGame, SubmitGuess)
 from src.models.listing_public import ListingPublic
 
 router = APIRouter()
@@ -174,6 +177,33 @@ def _wire(app, room, event):            # state.py event -> wire model, the #L24
         case GameStarted(rounds_total=rt, city=city):
             return EvtGameStarted(seq=_next_seq(app, room.room_code),
                                   data=GameStartedPayload(rounds_total=rt, city=city))
+
+        case GuessAck(round_no=rn):
+            # A receipt (#L119): publish() hands this frame to the guesser alone. It still takes a
+            # number from the room's counter, because seq is the ROOM's monotonic event number
+            # (#L94) and "minted from the first event" (#L211) — what is private about a receipt is
+            # its delivery, not its numbering. A peer watching only its own frames therefore sees a
+            # gap; nothing reads gaps until a replay buffer exists, and that was cut (#L289).
+            return EvtGuessAck(seq=_next_seq(app, room.room_code),
+                               data=GuessAckPayload(round_no=rn))
+
+        case GuessCount(n=n, of=of):
+            # The only guess-shaped thing the rest of the room ever gets: two counts, never a value
+            # (#L127). Both numbers come from state.py — `of` is CONNECTED players, which is the
+            # difference between "waiting for 1" and "waiting for a ghost" (trap 6). Recomputing it
+            # here from len(room.players) is the same mistake as counting seats for 4004.
+            return EvtGuessCount(seq=_next_seq(app, room.room_code),
+                                 data=GuessCountPayload(n=n, of=of))
+
+        case RoundEnded(actual_price=ap, results=rs, standings=st):
+            # Mapped a step early: the card lists RoundEnded under step 6, but step 5's Check is
+            # "round_ended arrives immediately, long before the timer, with both results" — without
+            # this branch that sentence cannot be observed at all. `round` and `deadline_ms` ride on
+            # the state event since step 3 and have nowhere to go here: RoundEndedPayload has no
+            # such field, so the client still cannot tell WHICH round ended. Left as an open
+            # question rather than fixed sideways into the wire.
+            return EvtRoundEnded(seq=_next_seq(app, room.room_code),
+                                 data=RoundEndedPayload(actual_price=ap, results=rs, standings=st))
 
         case RoundStarted():
             # The one place the secret is dropped, so it is the one place worth over-explaining.
@@ -340,6 +370,18 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     await _room_gone(ws, q)
                     return
 
+            case CmdSubmitGuess(data=d):
+                if room is None:
+                    q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
+                elif not _send_to_room(ws, room, SubmitGuess(player_id=me.player_id,
+                                                             round=d.round, price=d.price)):
+                    await _room_gone(ws, q)
+                    return
+                # `d.round` is the TOKEN from round_started, not the round number — equal only in
+                # round 1, which is what makes every bug here look fine exactly once (trap 7). The
+                # token check and STALE_ROUND are state.py's; the guess value goes no further than
+                # the room, and guess_count is what the rest of the room is allowed to see (#L127).
+
             case CmdLeaveRoom(data=d):
                 if room is None:
                     q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
@@ -411,8 +453,12 @@ async def publish(app, room: Room, cmd, events) -> None:
         wire_evt = _wire(app, room, evt)
         if wire_evt is None:
             continue
-        if isinstance(wire_evt, EvtError):
-            # a refusal is private: F2's acceptance turns on the peer seeing nothing
+        if isinstance(wire_evt, (EvtError, EvtGuessAck)):
+            # Two frames have exactly one recipient, and they are private for different reasons.
+            # A refusal: F2's acceptance turns on the peer seeing nothing. A receipt: guess_ack is
+            # "your guess landed" (#L119), which means nothing to anybody else — the room learns
+            # the same fact from guess_count, and learns it without the value (#L127).
+            # Everything else in the codec is a room event and is broadcast.
             app.state.bus.send(room.room_code, cmd.player_id, wire_evt)
         else:
             app.state.bus.broadcast(room.room_code, wire_evt)
