@@ -113,6 +113,8 @@ class RoundEnded:
     actual_price: float
     results: list[dict]
     standings: list[dict]
+    round: int                   # the token AGAIN - see the comment in _evaluate
+    deadline_ms: int             # the reveal deadline, so REVEALING closes itself (#L90)
 
 @dataclass
 class GameFinished:
@@ -254,7 +256,12 @@ class Room:
                             "error_pct": error_pct(guess, self.listing.price) if guess is not None else None})
         self.phase = Phase.REVEALING
         self.deadline_ms = self.clock.now() + REVEAL_SECONDS * 1000
-        return [RoundEnded(self.listing.price, results, self._standings())]
+        # round_token is deliberately NOT bumped here, so this deadline carries the SAME token as
+        # the round that just closed. The actor has to cancel-and-replace, not merely replace: a
+        # surviving round timer would pass handle()'s token guard (#L171), _deadline() would find
+        # REVEALING and advance() past a reveal nobody asked to skip.
+        return [RoundEnded(self.listing.price, results, self._standings(),
+                           self.round_token, self.deadline_ms)]
 
     def _advance(self) -> list:
         if self.round_no >= self.rounds_total:
