@@ -35,12 +35,12 @@ from src.game.protocol import (
     decode_command, encode, EvtPlayerLeft, EvtRoomClosed, RoomClosedPayload,
     EvtGameStarted, GameStartedPayload, EvtRoundStarted, RoundStartedPayload,
     CmdSubmitGuess, EvtGuessAck, GuessAckPayload, EvtGuessCount, GuessCountPayload,
-    EvtRoundEnded, RoundEndedPayload
+    EvtRoundEnded, RoundEndedPayload, CmdNextRound, EvtGameFinished, GameFinishedPayload
 )
 from src.game.selection import NotEnoughListings, select_game_listings
-from src.game.state import (GameStarted, GuessAck, GuessCount, Phase, Player, Room, RoundEnded,
-                            RoundStarted, SetSettings, LobbyUpdated, Error, PeerLeft, PlayerLeft,
-                            StartGame, SubmitGuess)
+from src.game.state import (GameFinished, GameStarted, GuessAck, GuessCount, NextRound, Phase,
+                            Player, Room, RoundEnded, RoundStarted, SetSettings, LobbyUpdated,
+                            Error, PeerLeft, PlayerLeft, StartGame, SubmitGuess)
 from src.models.listing_public import ListingPublic
 
 router = APIRouter()
@@ -204,6 +204,14 @@ def _wire(app, room, event):            # state.py event -> wire model, the #L24
             # question rather than fixed sideways into the wire.
             return EvtRoundEnded(seq=_next_seq(app, room.room_code),
                                  data=RoundEndedPayload(actual_price=ap, results=rs, standings=st))
+
+        case GameFinished(standings=st, persisted=persisted):
+            # The frame that ends the game, and the reason step 3 cancels on this event rather than
+            # arming anything: GAME_OVER has no deadline, so a handle still live here would fire into
+            # a finished room. `persisted` is False until F6's write exists — the payload says so
+            # rather than letting a client assume the standings were saved (#L255).
+            return EvtGameFinished(seq=_next_seq(app, room.room_code),
+                                   data=GameFinishedPayload(standings=st, persisted=persisted))
 
         case RoundStarted():
             # The one place the secret is dropped, so it is the one place worth over-explaining.
@@ -382,6 +390,18 @@ async def read(ws: WebSocket, connection: dict) -> None:
                 # token check and STALE_ROUND are state.py's; the guess value goes no further than
                 # the room, and guess_count is what the rest of the room is allowed to see (#L127).
 
+            case CmdNextRound():
+                if room is None:
+                    q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
+                elif not _send_to_room(ws, room, NextRound(player_id=me.player_id)):
+                    await _room_gone(ws, q)
+                    return
+                # No payload, no host check, no phase check — all three are state.py's, and the
+                # phase one matters most here: next_round is only legal in REVEALING, so a host who
+                # presses it during a round is refused rather than skipping their own game. Against
+                # the timer it is only ever a SHORTENING: the reveal deadline already exists (step 3),
+                # this hands over and the new RoundStarted re-arms the one handle.
+
             case CmdLeaveRoom(data=d):
                 if room is None:
                     q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
@@ -441,8 +461,9 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     
                                                                     
             # Everything left on the wire belongs to a later phase, and is told so rather than
-            # going quietly: start_game, submit_guess, next_round and their timer are F3, resume
-            # is F4's reduced rejoin, token_refresh is F5's seat upgrade.
+            # going quietly: resume is F4's reduced rejoin, token_refresh is F5's seat upgrade.
+            # The game's own four commands are all wired as of F3 step 6 — if one of them ever
+            # lands here again, the game silently stopped working, so this is worth a look.
             case _ as later:
                 q.put_nowait(_refuse(
                     "NOT_YET", f"{type(later).__name__} is wired in a later step"))
