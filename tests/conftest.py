@@ -9,9 +9,61 @@ import pytest
 import aiosqlite
 from fastapi.testclient import TestClient
 from src.api.main import app
+from src.config import PRICE_BAND
 from src.game.state import Player, Room
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+# --- two helpers more than one file needs (F3 step 8) ---------------------------------
+#
+# `CountingConn` came from `test_draw_listings.py`, whose own note asked for exactly this move
+# rather than writing the meter twice. `seed_city` is the coarse version of that file's
+# `add_listing`: "make this city big enough to host a game". The fine-grained one stays where the
+# gallery-order and photo-folding tests need it, because a fixture nobody can add a photo to is a
+# fixture those tests would have to work around.
+
+class CountingConn:
+    """Counts SQL statements by standing in front of the connection.
+
+    The query budget (#L204) is a claim about statements, so the only honest meter is one the code
+    under test cannot route around. `__getattr__` forwards the rest, which is what keeps the wrapper
+    invisible to code that also commits or reads `lastrowid` off a returned cursor — a meter that
+    changed how the code behaved would be measuring itself.
+    """
+
+    def __init__(self, conn):
+        self.conn, self.n = conn, 0
+
+    async def execute(self, *args, **kwargs):
+        self.n += 1
+        return await self.conn.execute(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+
+async def seed_city(conn, city: str, n: int, *, first_price: float = 900.0, photos: int = 1) -> None:
+    """`n` listings in `city`, every one inside `PRICE_BAND` and each with `photos` pictures.
+
+    Prices step by 100 so two listings can never share one, which is what makes "did the same flat
+    come back twice" answerable from the frames alone. `connect(":memory:")` already ran the schema;
+    `data/` stays untouched, as #L260 requires.
+    """
+    lo, _hi = PRICE_BAND
+    for i in range(n):
+        price = min(first_price + 100 * i, _hi)
+        cursor = await conn.execute(
+            "INSERT INTO listings (external_id, city, country, name, property_type, room_type,"
+            " accommodates, reviews_count, price)"
+            " VALUES (?, ?, 'Czechia', ?, 'Entire home', 'Entire home/apt', 2, 0, ?)",
+            (f"{city.lower()}-{i}", city, f"{city} flat {i}", price))
+        listing_id = cursor.lastrowid
+        for order in range(1, photos + 1):
+            await conn.execute(
+                "INSERT INTO photos (listing_id, image_url, display_order) VALUES (?, ?, ?)",
+                (listing_id, f"https://r2.test/{city.lower()}-{i}-{order}.jpg", order))
+    await conn.commit()
 
 
 class FakeClock():

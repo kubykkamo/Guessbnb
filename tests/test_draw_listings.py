@@ -21,23 +21,9 @@ from src.game.selection import NotEnoughListings, select_game_listings
 from src.models import Listing, Photo
 from src.repositories.db import connect
 from src.repositories.listing_repository import draw_listings
+from tests.conftest import CountingConn     # moved out of this file at step 8, as its note asked
 
 _names = itertools.count()
-
-
-class Counting:
-    """Counts SQL statements. Step 8's budget check needs the same thing; when that step comes,
-    move this to conftest.py rather than writing it twice."""
-
-    def __init__(self, conn):
-        self.conn, self.n = conn, 0
-
-    async def execute(self, *args, **kwargs):
-        self.n += 1
-        return await self.conn.execute(*args, **kwargs)
-
-    def __getattr__(self, name):
-        return getattr(self.conn, name)
 
 
 @pytest.fixture
@@ -82,7 +68,7 @@ async def test_the_whole_draw_is_one_sql_statement(db):
     """The budget for a whole game is two queries (#L204), and this is one of them. Any 'and now
     fetch the photos' added later is the acceptance bullet dying, so it is counted here."""
     await three_shaped_listings(db)
-    counted = Counting(db)
+    counted = CountingConn(db)
 
     await draw_listings(counted, "Prague", 3, PRICE_BAND)
 

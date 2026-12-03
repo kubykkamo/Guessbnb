@@ -125,7 +125,7 @@ async def recv_closed(ws, timeout: float = TIMEOUT) -> tuple[int, str]:
     raise AssertionError("expected the socket to close, and an event arrived instead")
 
 
-def assert_no_price_leak(snapshot: dict, _path: str = "") -> None:
+def assert_no_price_leak(snapshot: dict, _path: str = "", *, top_level_only=()) -> None:
     """Walk a `room_state` snapshot and prove no price-bearing key survived the redaction.
 
     The snapshot is the security boundary of the whole game (#L127, Q-005) and in F2 it leaks on
@@ -133,12 +133,25 @@ def assert_no_price_leak(snapshot: dict, _path: str = "") -> None:
     `vars(room)` here would ship `draw` and `listing.price` to every client (trap 1 in
     f2_steps.md). Walking keys rather than asserting one shape means the test still holds when
     F3 adds real fields.
+
+    `top_level_only` exempts names, and only as a key of the value handed in — never deeper. It
+    exists for one of them: F3 step 0 named the sanctioned public read model's field `listing`, on
+    `round_started`, so the name this walk used to refuse is now the name the game is required to
+    send. An exemption by NAME is only safe next to a whitelist of SHAPE, which is why
+    `test_no_price_leak.py` pairs it with `set(payload["listing"]) == set(ListingPublic.model_fields)`
+    — `price` cannot come back inside a key that is allowed, because the keys themselves are pinned.
     """
     banned = {"price", "draw", "listing", "listings", "answer", "correct"}
+    if top_level_only:
+        # Exempt at THIS level and then consume the exemption, so it cannot travel down with the
+        # recursion. Keyed on the argument rather than on `_path` being empty because callers pass a
+        # label here for the failure message ("frame[round_started]"), and a label is not a depth.
+        banned -= set(top_level_only)
+        top_level_only = ()
     if isinstance(snapshot, dict):
         for key, value in snapshot.items():
             assert key not in banned, f"leaked {key!r} at {_path or 'room_state'}: {value!r}"
-            assert_no_price_leak(value, f"{_path or 'room_state'}.{key}")
+            assert_no_price_leak(value, f"{_path or 'room_state'}.{key}", top_level_only=top_level_only)
     elif isinstance(snapshot, list):
         for i, item in enumerate(snapshot):
-            assert_no_price_leak(item, f"{_path or 'room_state'}[{i}]")
+            assert_no_price_leak(item, f"{_path or 'room_state'}[{i}]", top_level_only=top_level_only)
