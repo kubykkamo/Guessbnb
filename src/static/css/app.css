@@ -1,0 +1,216 @@
+/* Mobile-first, because the wireframes are "Desktop+Phone" and the phone is the harder one. No
+   framework and no build step: this file is served as it is written, which is what "čistě na
+   Vanilla JS" (Guessbnb.docx) implies for CSS too. Leaflet's own stylesheet is loaded separately and
+   BEFORE this one, so the overrides at the bottom of this file win. */
+
+:root {
+  --bg: #0f1115;
+  --card: #191d26;
+  --line: #2a3140;
+  --ink: #eef1f6;
+  --muted: #98a2b3;
+  --brand: #ff6b4a;
+  --ok: #35c48a;
+  --bad: #ff5d5d;
+  --radius: 14px;
+  --gap: 14px;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+@media (prefers-color-scheme: light) {
+  :root { --bg: #f6f7f9; --card: #fff; --line: #e3e6ec; --ink: #14181f; --muted: #5b6472; }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 16px/1.45 var(--font);
+  -webkit-text-size-adjust: 100%;
+}
+
+/* Wide enough for the round's two columns — a 3:2 photo beside a readable guess card — without the
+   text lines running 90 characters long. Below 900px everything below collapses to one column. */
+.shell { max-width: 1180px; margin: 0 auto; padding: 16px 16px 48px; }
+.narrow { max-width: 460px; }
+
+/* The one layout primitive: a section that is one column on a phone and media-left /
+   decide-right on a desktop. minmax(0, …) on the left track is load-bearing — without it a grid
+   item containing a 1200px image refuses to shrink and pushes the whole page wider than the window. */
+.split { display: grid; gap: var(--gap); align-items: start;  }
+@media (min-width: 900px) {
+  .split { grid-template-columns: minmax(0, 1.35fr) minmax(340px, 1fr);grid-template-columns: 1fr 1fr; }
+}
+
+/* The header that follows you around a room: code, round, and who you are. Small enough to live on
+   a phone without eating the card. */
+.chrome {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 0 16px; border-bottom: 1px solid var(--line); margin-bottom: 16px;
+}
+.chrome .right { margin-left: auto; }
+.logo { font-size: 22px; color: var(--brand); }
+.brand { text-align: center; margin-bottom: 24px; }
+.brand h1 { margin: 0; letter-spacing: .12em; font-size: 28px; }
+.tagline { margin: 4px 0 0; color: var(--muted); }
+
+.card {
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 16px; margin-bottom: var(--gap);
+}
+
+.card > summary { cursor: pointer; color: var(--muted); }
+.stack > * + * { margin-top: var(--gap); align-items: end; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; justify-content: space-between; }
+h2 { font-size: 23px; margin: 0; }
+.lede { font-size: 19px; margin: 0; margin-top: 10px; }
+.muted { color: var(--muted); font-size: 14px; }
+.hint { color: var(--muted); font-size: 13px; }
+
+.btn {
+  font: inherit; padding: 11px 16px; border-radius: 10px; cursor: pointer;
+  border: 1px solid var(--line); background: transparent; color: var(--ink);
+}
+.btn:hover:not(:disabled) { border-color: var(--brand); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; font-weight: 600; }
+.btn.tiny { padding: 3px 8px; font-size: 12px; }
+
+.field { display: block; }
+.field > span { display: block; font-size: 13px; color: var(--muted); margin-bottom: 5px; }
+.field input, .field select {
+  width: 100%; padding: 11px 12px; border-radius: 10px; font: inherit;
+  border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+}
+.tabular { font-variant-numeric: tabular-nums; }
+.remaining {font-size: 23px;}
+.seats { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.seat { display: flex; align-items: center; gap: 8px; }
+.seat.me strong::after { content: " ←"; color: var(--muted); }
+.chip {
+  font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 2px 7px;
+  border: 1px solid var(--line); border-radius: 999px; color: var(--muted);
+}
+
+/* Listing facts as a definition list: the wireframe's "Type / Capacity / Bedrooms / Rating" block is
+   label-and-value, and a dl says that without a table's implications. */
+.facts { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0; font-size: 14px; margin-top: 10px; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+
+/* The gallery.
+   The box is 3:2 because that is what the files are: measured on the live bucket, every image is
+   1200 px wide and the heights come back 798 / 800 / 900 (with the odd 1600 portrait), so 3:2 is the
+   common ratio. This is also the fix for "photos look blurry": a box whose ratio is far from the
+   file's — a full-width card 260 px tall is about 2.8:1 — makes object-fit: cover crop to a centre
+   strip and then upscale it. Matching the ratio means the browser downscales 1200 px into ~700 px
+   instead, which is what sharp actually is. The wire carries no width/height per photo, so the ratio
+   is a property of the layout, not a claim about any one image.
+   Sources are never upscaled beyond their own 1200 px because .split caps the left column well below
+   that. Portrait shots get cropped top and bottom — the alternative is a card that jumps in height
+   mid-round, 30 seconds before a deadline. */
+.photo { position: relative; margin: 0; order: 1}
+#photoImg { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; border-radius: 12px;
+            background: var(--bg); display: block; }
+
+/* Arrows on the image, as in the wireframe, not below it. They sit inside the figure so they move
+   with the photo, and they are real <button>s (the JS hides both when a listing has one photo, so a
+   tap on a single-photo gallery is not even possible). */
+.photoNav {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  width: 42px; height: 56px; border-radius: 10px; cursor: pointer; font-size: 26px; line-height: 1;
+  color: #fff; background: rgba(15, 17, 21, .45); border: 1px solid rgba(255, 255, 255, .25);
+  display: grid; place-items: center; padding: 0;
+}
+.photoNav:hover { background: rgba(15, 17, 21, .72); }
+.photoNav.left { left: 10px; }
+.photoNav.right { right: 10px; }
+.photoCount {
+  position: absolute; right: 10px; bottom: 10px; padding: 3px 9px; border-radius: 999px;
+  font-size: 12px; color: #fff; background: rgba(15, 17, 21, .6);
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 520px) {
+  .photoNav { width: 38px; height: 46px; font-size: 22px; }
+}
+
+.table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.table th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px;
+            text-transform: uppercase; letter-spacing: .06em; }
+.table th, .table td { padding: 7px 4px; border-bottom: 1px solid var(--line); }
+.table td:last-child, .table th:last-child { text-align: right; color: var(--ok); }
+
+.standings { margin: 0; padding-left: 22px; }
+.standings li { padding: 4px 0; }
+
+.log { font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 10px 0 0;
+       padding-left: 0; list-style: none; max-height: 320px; overflow: auto; color: var(--muted); }
+.log li { white-space: pre-wrap; word-break: break-word; }
+
+/* Errors are a banner, never a dialog: the socket survives every refusal, so the page must too. */
+.error {
+  background: color-mix(in srgb, var(--bad) 14%, transparent); border: 1px solid var(--bad);
+  color: var(--ink); border-radius: 10px; padding: 10px 12px; margin: 0 0 var(--gap); font-size: 14px;
+}
+/* A stub is a thing the client admits it cannot do yet. Visible on purpose — the roadmap is emphatic
+   that a fake affordance is worse than none (#L307). */
+.stub {
+  border-left: 3px solid var(--brand); padding: 8px 12px; font-size: 13px; color: var(--muted);
+  background: color-mix(in srgb, var(--brand) 8%, transparent); border-radius: 0 8px 8px 0;
+}
+
+/* ---- the map -------------------------------------------------------------
+   A height is not decoration: Leaflet measures its container when the map is created, and a div
+   with no height is 0px tall, which reads as "Leaflet is broken" when it is this rule missing.
+   Leaflet itself never sets a height on the container. */
+#map { height: 280px; border-radius: 10px; background: var(--bg); order: 2;}
+
+/* Leaflet ships its own font stack for zoom buttons and attribution; inherit ours so the map does
+   not look like a stranger pasted into the card. */
+.leaflet-container { font: 13px var(--font); }
+.leaflet-control-attribution { font-size: 10px; }
+
+/* ---- the guess ----------------------------------------------------------
+   Slider and number are two faces of one integer, kept in sync in guess.js. The number is the
+   authoritative one: protocol.py caps `price` at ge=1 and NOTHING above — deliberately, because a
+   wildcard round (#L157) may draw above PRICE_BAND — so this input has no max attribute and the
+   slider stretches to fit whatever is typed rather than clipping a legal guess.
+   accent-color is the one modern property that styles a range input's filled track and thumb
+   without replacing the control, which on a phone means the OS keeps its own touch target. */
+.guessRow { display: grid; grid-template-columns: 1fr 150px; gap: 12px; align-items: center; }
+#guessRange { width: 100%; accent-color: var(--brand); height: 30px; }
+#guessPrice { width: 100%; padding: 11px 12px; border-radius: 10px; text-align: right;
+              font: 600 18px var(--font); font-variant-numeric: tabular-nums;
+              border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+#submitGuess { min-width: 168px; }
+#guessCard.submitted { opacity: .72; }
+
+.media-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--gap);
+  width: 100%;
+}
+
+
+@media (min-width: 768px) {
+  .media-grid {
+    grid-template-columns: 1fr 1fr;
+    align-items: stretch;
+  }
+
+  .media-grid .mapWrap {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .media-grid #map {
+    flex: 1;
+    min-height: 260px;
+  }
+}
+
+
+

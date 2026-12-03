@@ -1,0 +1,139 @@
+<!doctype html>
+<!-- index.html — the landing screen, self-contained: CSS inline, script inline, zero asset requests.
+
+     Everything the other screens load separately is inlined here: the CSS is the subset this page
+     the script has no imports because a file you double-click cannot resolve them. That is the whole
+     needs and the script has no imports, so it also opens by double-click. That is the point, and it
+     is why this file is the ONLY copy of the landing screen: a second standalone copy is how the
+     markup ends up living in two places and drifting.
+
+     This IS the served landing page: main.py mounts src/templates at "/", so `/` resolves here and
+     the buttons below hand off to /room.html. The room's own code lives in src/static/js/ and its
+     stylesheet in src/static/css/app.css; this page asks for neither, which is why it works offline.
+
+     It is a vanilla-JS shell per Guessbnb.docx ("čistě na Vanilla JS"), and it sends nothing: the
+     buttons hand off by URL, because opening a socket just to create_room and close it would seat a
+     player and then leave a ghost behind (see src/static/js/room.js for the socket that does the work).
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GUESSBNB — guess the price and beat your friends</title>
+  <style>
+    :root {
+      --bg: #0f1115; --card: #191d26; --line: #2a3140; --ink: #eef1f6; --muted: #98a2b3;
+      --brand: #ff6b4a; --bad: #ff5d5d; --radius: 14px; --gap: 14px;
+      --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    @media (prefers-color-scheme: light) {
+      :root { --bg: #f6f7f9; --card: #fff; --line: #e3e6ec; --ink: #14181f; --muted: #5b6472; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink);
+           font: 16px/1.45 var(--font); -webkit-text-size-adjust: 100%; }
+    .shell { max-width: 460px; margin: 0 auto; padding: 32px 16px 48px; }
+    .brand { text-align: center; margin-bottom: 24px; }
+    .logo { font-size: 30px; color: var(--brand); }
+    .brand h1 { margin: 0; letter-spacing: .12em; font-size: 30px; }
+    .tagline { margin: 6px 0 0; color: var(--muted); }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+            padding: 16px; margin-bottom: var(--gap); }
+    .stack > * + * { margin-top: var(--gap); }
+    h2 { font-size: 17px; margin: 0; }
+    .hint, .muted { color: var(--muted); font-size: 13px; }
+    .btn { font: inherit; padding: 12px 16px; border-radius: 10px; cursor: pointer; width: 100%;
+           border: 1px solid var(--line); background: transparent; color: var(--ink); }
+    .btn:hover { border-color: var(--brand); }
+    .btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; font-weight: 600; }
+    .field { display: block; }
+    .field > span { display: block; font-size: 13px; color: var(--muted); margin-bottom: 5px; }
+    .field input { width: 100%; padding: 11px 12px; border-radius: 10px; font: inherit;
+                   border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+    .field input#code { text-transform: uppercase; letter-spacing: .18em;
+                        font: 600 18px/1.2 ui-monospace, Menlo, monospace; }
+    .error { background: color-mix(in srgb, var(--bad) 14%, transparent); border: 1px solid var(--bad);
+             border-radius: 10px; padding: 10px 12px; margin: 0 0 var(--gap); font-size: 14px; }
+    #offline { border-left: 3px solid var(--brand); padding: 8px 12px; font-size: 13px;
+               color: var(--muted); background: color-mix(in srgb, var(--brand) 8%, transparent);
+               border-radius: 0 8px 8px 0; margin-bottom: var(--gap); }
+  </style>
+</head>
+<body>
+<main class="shell">
+  <header class="brand">
+    <div class="logo" aria-hidden="true">⌂</div>
+    <h1>GUESSBNB</h1>
+    <p class="tagline">Guess the price and beat your friends!</p>
+  </header>
+
+  <p id="offline" hidden>This is a static mock opened straight from disk — there is no server behind
+    these buttons. Run <code>uvicorn src.api.main:app --reload</code> and open the served page.</p>
+
+  <p id="error" class="error" role="status" hidden></p>
+
+  <section class="card stack">
+    <!-- "Play solo" is enabled because the server lets it: _start_game has no minimum-players guard
+         and one seat is everyone the round was waiting for. That is observed behaviour, not a
+         decision anyone made — if solo should be illegal, the guard belongs in state.py. -->
+    <button id="create" class="btn primary">Create room</button>
+    <button id="solo" class="btn">Play solo</button>
+  </section>
+
+  <section class="card stack">
+    <h2>Join room</h2>
+    <label class="field">
+      <span>Room code</span>
+      <input id="code" maxlength="6" placeholder="4KL6DC" autocomplete="off"
+             spellcheck="false" autocapitalize="characters">
+    </label>
+    <label class="field">
+      <span>Your name</span>
+      <input id="name" maxlength="24" placeholder="Pepa" autocomplete="nickname">
+    </label>
+    <button id="join" class="btn">Join room</button>
+  </section>
+
+  <!-- display_name is min_length=1 on the wire, so asking once here beats prompting on both
+       buttons. 24 characters is the same payload's max_length. -->
+  <p class="hint">The name is what other seats see, 1–24 characters.</p>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const show = (message) => { $("error").textContent = message; $("error").hidden = !message; };
+
+  // No server, no pretending. The buttons below would navigate to /room.html, which does not exist
+  // on file://, so a mock that looked alive would be the one thing the roadmap rules out (#L307).
+  const SERVED = location.protocol !== "file:";
+  $("offline").hidden = SERVED;
+
+  const displayName = () => {
+    const name = $("name").value.trim();
+    if (!name) { show("Pick a name first — the server requires one."); $("name").focus(); return null; }
+    if (name.length > 24) { show("24 characters at most."); return null; }
+    show("");
+    return name;
+  };
+
+  const go = (query) => { location.href = `/room.html?${query}`; };
+
+  $("create").onclick = () => { const name = displayName(); if (name) go(`new=1&name=${encodeURIComponent(name)}`); };
+  $("solo").onclick   = () => { const name = displayName(); if (name) go(`new=1&solo=1&name=${encodeURIComponent(name)}`); };
+
+  $("join").onclick = () => {
+    const name = displayName();
+    const code = $("code").value.trim().toUpperCase();
+    if (!name) return;
+    // 4–8 characters is a shape check on a code we mint as 6; the real answer is the server's
+    // NOT_IN_ROOM error frame, which arrives with the socket still open.
+    if (!/^[A-Z0-9]{4,8}$/.test(code)) { show("A room code is 4–8 letters or digits."); return; }
+    go(`code=${code}&name=${encodeURIComponent(name)}`);
+  };
+
+  for (const id of ["code", "name"]) {
+    $(id).addEventListener("keydown", (event) => { if (event.key === "Enter") $("join").click(); });
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,163 @@
+<!doctype html>
+<!-- One room, one socket, four sections.
+
+     The sections are not pages. Navigating would close the socket, and with `resume` still NOT_YET
+     there is no way back into a room that left LOBBY — so a player who reloaded would be out of
+     their own game. `data-section` on <body> is the only routing there is; room.js moves it.
+
+     Layout: a phone gets one column in the order you actually look at things (photo, map, facts,
+     guess). From 900px up the round splits into two columns — media left, decide-and-send right —
+     because a 3:2 photo at phone width is 360px and at desktop width would be a 1100px wall of
+     pixels with the guess control a scroll away.
+
+     Script order is not arbitrary: leaflet.js is a classic script that publishes the global `L`,
+     and room.js is a module that reads it lazily. Load the module first and it runs before Leaflet
+     exists. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GUESSBNB — room</title>
+  <!-- Leaflet's stylesheet first, app.css after: the map's rules stay the base and the overrides at
+       the bottom of app.css (font, attribution size) are the ones that win. -->
+  <link rel="stylesheet" href="/static/css/leaflet.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body data-section="connecting">
+<main class="shell">
+  <header class="chrome">
+    <span class="logo" aria-hidden="true">⌂</span>
+    <strong id="roomCode">—</strong>
+    <span id="roundNo" class="muted"></span>
+    <span id="whoami" class="muted right"></span>
+  </header>
+
+  <p id="banner" class="error" role="status" hidden></p>
+
+  <!-- ---------------- lobby ---------------- -->
+  <section data-panel="lobby">
+    <div class="split">
+      <div class="card stack">
+        <h2>Room lobby</h2>
+        <p class="muted">Lobby code: <strong id="lobbyCode">—</strong>
+          <button id="copyCode" class="btn tiny">Copy</button></p>
+        <ul id="seats" class="seats"></ul>
+        <p id="waiting" class="muted">Waiting for other players…</p>
+      </div>
+
+      <div class="card stack">
+        <h2>Room settings</h2>
+        <label class="field">
+          <span>Choose a city</span>
+          <!-- Populated from /api/cities, not typed in here: main.py already exposes the list the
+               server will accept, and a second copy of it in the client is how a city that exists in
+               one place and not the other becomes a NOT_ENOUGH_LISTINGS at Start game. -->
+          <select id="city"><option value="Prague">Prague</option></select>
+        </label>
+        <label class="field">
+          <span>Number of rounds (3–10)</span>
+          <input id="rounds" class="tabular" type="number" min="3" max="10" step="1" value="5">
+        </label>
+        <div class="row">
+          <button id="save" class="btn">Save</button>
+          <button id="start" class="btn primary">Start game</button>
+        </div>
+        <p class="hint">Only the host's settings count; anyone can press Start and the server decides.
+          A city too small for the round count refuses by name and keeps the socket open.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ---------------- round ---------------- -->
+  <section data-panel="round">
+    <div class="stack">
+
+      <!-- Horní řádek: fotky vlevo, mapa vpravo -->
+      <div class="media-grid">
+        <div>
+          <figure class="photo" id="photoBox">
+            <img id="photoImg" alt="" decoding="async">
+            <button id="photoPrev" class="photoNav left" type="button" aria-label="previous photo">&lsaquo;</button>
+            <button id="photoNext" class="photoNav right" type="button" aria-label="next photo">&rsaquo;</button>
+            <span id="photoCount" class="photoCount" aria-live="polite"></span>
+          </figure>
+          <p id="photoFallback" class="muted" hidden></p>
+        </div>
+
+        <div class="mapWrap">
+          <div id="map" role="img" aria-label="approximate location of the listing"></div>
+          <p id="mapFallback" class="muted" hidden></p>
+          <p id="mapNote" class="hint" hidden></p>
+        </div>
+      </div>
+
+      <!-- Spodní řádek: podrobnosti a formulář pro tip -->
+      <div class="split">
+        <div class="card stack">
+          <h2>What's the nightly rate?</h2>
+          <p id="listingName" class="lede"></p>
+          <dl id="listingFacts" class="facts"></dl>
+          <p class="muted">Round <strong id="roundNo2"></strong> ·
+            guesses in <strong id="guessCount">0/0</strong> (values are never sent, #L127)</p>
+        </div>
+
+        <div class="card stack" id="guessCard">
+          <h2>Your price estimate per night (CZK)</h2>
+          <div class="guessRow">
+            <input id="guessRange" type="range" min="500" max="20000" step="50" value="5000"
+                   aria-label="price slider, in CZK per night">
+            <input id="guessPrice" class="tabular" type="number" min="1" step="50" value="5000"
+                   inputmode="numeric" aria-label="price in CZK per night">
+          </div>
+          <p id="rangeNote" class="hint"></p>
+          <div class="row">
+            <button id="submitGuess" class="btn primary">Submit guess</button>
+            <span id="guessState" class="muted" role="status"></span>
+            <strong id="countdown" class="remaining"> </strong>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+  <!-- ---------------- reveal ---------------- -->
+  <section data-panel="reveal">
+    <div class="card stack">
+      <h2>Actual rate: <span id="actualPrice">—</span> CZK</h2>
+      <table class="table"><thead><tr><th>Player</th><th>Guessed</th><th>Error</th><th>Points</th>
+        </tr></thead><tbody id="resultsRows"></tbody></table>
+      <!-- NO COUNTDOWN, and that is the wire's fault rather than this page's: RoundEndedPayload
+           carries no deadline_ms, so the frame that reveals the answer does not say when the next
+           round opens — the open item F3 step 5 left in ws.py's _wire. state.py arms the timer anyway
+           and hands over on its own (#L90), so the honest sentence beats a number nothing on the
+           wire supports. Add the countdown when the payload grows the field, not before. -->
+      <p class="muted">The next round opens by itself — nobody has to press anything. This page does
+        not know when, because <code>round_ended</code> carries no deadline.</p>
+    </div>
+  </section>
+
+  <!-- ---------------- results ---------------- -->
+  <section data-panel="results">
+    <div class="card stack">
+      <h2>Final results</h2>
+      <ol id="standingsRows" class="standings"></ol>
+      <p id="persisted" class="muted"></p>
+      <div class="stub">
+        <em>Play again</em> needs F5 and the global leaderboard needs a server half that does not
+        exist yet, so neither is rendered as a button that does nothing.
+      </div>
+    </div>
+  </section>
+
+  <!-- The event log is the client's version of scripts/play_demo.py's printed seq: when a screen
+       looks wrong, this says what actually arrived, in order, with numbers. -->
+  <details class="card">
+    <summary>Event log (<span id="frameCount">0</span>)</summary>
+    <ul id="frameLog" class="log"></ul>
+  </details>
+</main>
+
+<script src="/static/js/leaflet.js"></script>
+<script type="module" src="/static/js/room.js"></script>
+</body>
+</html>

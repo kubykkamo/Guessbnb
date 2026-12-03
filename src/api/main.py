@@ -1,8 +1,10 @@
 #app entry point
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.staticfiles import StaticFiles
 from src.game.bus import InProcessBus
 from src.repositories import listing_repository
 from src.repositories.db import connect
@@ -46,3 +48,33 @@ async def get_cities(request: Request) -> dict[str, list[str]]:
     return {"cities": cities}
 
 # F2 ----
+
+
+# ---- the client -------------------------------------------------------------
+#
+# Two documents in src/templates (index.html, room.html) and their assets in src/static
+# (css/, js/, images/). `html=True` on the "/" mount is what makes `/` mean index.html and
+# `/room.html` just work. No Jinja, and that is not laziness — jinja2 is not even installed, and an
+# endpoint that could render a listing server-side would be a SECOND path out of the database for a
+# price to travel along. ListingPublic on the `round_started` frame is the one redaction boundary
+# this project has (#L127), and the client gets nothing that did not cross it. If templates ever
+# want real placeholders, `pip install jinja2` and swap the mount for Jinja2Templates.
+#
+# LAST in the module on purpose: Starlette matches in order, so /ws and /api/... above win and the
+# "/" mount only sees what they refused. The price is that an unknown path now answers with
+# static-files 404 text rather than FastAPI's JSON 404.
+TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+# /static is mounted BEFORE the "/" mount, which is not a style choice: a Mount matches by prefix and
+# "/" matches everything, so a route registered after it could never be reached. Everything the pages
+# reference — app.css, leaflet.css, leaflet.js, the client's ES modules — is served from here.
+#
+# Leaflet 1.9.4 is vendored rather than CDN'd (BSD-2-Clause, licence kept beside it at
+# src/static/js/leaflet-LICENSE): no build step, which is what "čistě na Vanilla JS" implies, and no
+# third-party request at page-load time except for the map tiles themselves. Its control images live
+# in src/static/images/ because leaflet.css url()s them relative to itself.
+if STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="assets")
+
+app.mount("/", StaticFiles(directory=TEMPLATES_DIR, html=True), name="static")
