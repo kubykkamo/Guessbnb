@@ -286,6 +286,49 @@ def _wire(app, room, event):            # state.py event -> wire model, the #L24
             print(f"[ws] unmapped event: {type(unknown).__name__}")
             return None
 
+def _rehydrate(app, room: Room) -> list:
+    """The frame(s) that put a returning player back into the phase they are actually in.
+
+    `room_joined` answers the question #L214 asks — phase, round number, round token — and it is not
+    enough to PLAY: a snapshot of a room does not contain the flat whose price is being guessed, and
+    30 s of a round is the whole game from the player's side. This builds that missing frame from the
+    room's own fields and it goes to ONE queue, the returner's.
+
+    It goes through `_wire` rather than building a frame here, which is the entire point: the
+    `RoundStarted` arm of `_wire` is the single place a `Listing` becomes a `ListingPublic` (#L127),
+    and a resume that assembled its own listing payload would put a second redaction boundary beside
+    it — one to remember, one to get wrong. Reusing the arm means a resumed frame is redacted exactly
+    as the original was, because it IS the original, rebuilt from the same fields.
+
+    The frames take numbers from `_next_seq` like any other, for the reason the `GuessAck` arm gives:
+    what is private about these is their delivery, not their numbering.
+
+    Phase by phase:
+
+      * `ROUND_OPEN` — `round_started`, the same one the room saw when the round dealt. The client's
+        existing handler paints the photo, the map and the countdown from it, so nothing on the client
+        needed learning a new frame.
+      * `GAME_OVER` — `game_finished`. A finished room lingers until its grace runs out, and a player
+        who comes back to one is otherwise left standing in a lobby with no game. The standings are
+        rebuilt from `room._standings()`, the same call `_advance` passed to the original.
+      * `REVEALING` — deliberately nothing. `RoundEnded`'s `results` are assembled inside `_evaluate`
+        and never kept on the room, so resending one would mean a new Room field to remember for an
+        eight-second window. The reveal closes by itself and the next `round_started` paints the
+        screen, which makes the gap a short one rather than a stuck one. Recorded in OPEN.md.
+      * `LOBBY` — nothing; the snapshot is the whole picture. `STARTING` and `FINISHING` cannot be
+        observed from outside a single `handle()` call (#L219, Q-011).
+    """
+    match room.phase:
+        case Phase.ROUND_OPEN:
+            return [_wire(app, room, RoundStarted(
+                room.round_no, room.rounds_total, room.round_token, room.listing, room.photos,
+                room.deadline_ms))]
+        case Phase.GAME_OVER:
+            return [_wire(app, room, GameFinished(standings=room._standings()))]
+        case _:
+            return []
+
+
 def _send_to_room(ws, room: Room, cmd) -> bool:
     """Hand a command to the room's own task. False if the room is gone.
 
@@ -552,6 +595,15 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     # a new `resumed` event because the client already knows how to read this one, and
                     # inventing a frame would have meant writing the client first.
                     q.put_nowait(_joined(ws.app, room, me))
+
+                    # …and the round itself, so the player is back IN it rather than merely informed
+                    # about it (`_rehydrate` builds it). Queued behind the snapshot deliberately:
+                    # `room_joined` hands the client its identity and seat list, then `round_started`
+                    # paints over them with the photo, the map and a countdown counting from the real
+                    # `deadline_ms`. There is no `await` anywhere between the register above and here,
+                    # so the room cannot change phase under the read that picks the frame.
+                    for frame in _rehydrate(ws.app, room):
+                        q.put_nowait(frame)
 
             # Everything left on the wire belongs to a later phase, and is told so rather than
             # going quietly: token_refresh is F5's seat upgrade. `resume` left this list in F4. The

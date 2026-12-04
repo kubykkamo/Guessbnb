@@ -6,7 +6,7 @@
 // thing to be wrong — the same reason the seat list is replaced by lobby_updated rather than
 // appended to optimistically.
 
-import { RoomSocket, rememberYou } from "./ws.js";
+import { RoomSocket, forgetYou, readYou, rememberYou } from "./ws.js";
 import { $, banner, countdown, logFrame, panel } from "./ui.js";
 import { initLobby } from "./lobby.js";
 import * as guess from "./guess.js";
@@ -25,6 +25,23 @@ const opening = joinCode
   ? { t: "join_room", data: { code: joinCode, display_name: displayName } }
   : { t: "create_room", data: { display_name: displayName } };
 
+// F4's rejoin, and the reason this page can be reloaded at all. A reload keeps the query string and
+// loses the socket, and `join_room` into a room that already left LOBBY is refused with 4003 — so a
+// browser that was seated here before asks for THAT seat instead of a new one.
+//
+// Which stored seat counts as "here": if the URL names a code it must be the same code the seat was
+// handed, so a tab pointed at ABC123 cannot resume a seat in XYZ789. A `new=1` URL is looser because
+// it is the URL a created room keeps across a reload, and what makes that safe is landing.js clearing
+// the seat on every deliberate visit — arrive from the landing page and it is a new seat, reload the
+// room and it is the same one.
+//
+// `let`, because the server may refuse it and this file then falls back (see the `error` handler).
+let resuming = null;
+const saved = readYou();
+if (saved && (!joinCode || saved.code === joinCode)) {
+  resuming = { t: "resume", data: { player_id: saved.playerId } };
+}
+
 let lobby = null;
 let me = null;
 
@@ -33,21 +50,27 @@ const socket = new RoomSocket({
 
   onOpen: () => {
     banner("");
-    socket.send(opening.t, opening.data);
+    const first = resuming ?? opening;
+    socket.send(first.t, first.data);
   },
 
   onClose: (event) => {
-    // Honest, and specific about what is missing. `resume` is F4; until it exists a reload cannot
-    // rejoin a room that left LOBBY, so the client says so instead of reconnecting into a refusal.
-    banner(`Connection closed${event.code ? ` (${event.code})` : ""}. Reloading this page will not ` +
-           `put you back in — rejoining a running room is refused until F4's resume exists.`);
+    // Honest, and specific about the limit. F4 gave the seat a way back — reload and this page
+    // `resume`s — but only while the room is still being kept, which is a grace window that starts
+    // when the last connected player went away (config.ROOM_GRACE_SECONDS; deliberately not quoted
+    // here, because a second copy of that number on the client is how it stops being true — the same
+    // trap guess.js documents for the slider's band).
+    banner(`Connection closed${event.code ? ` (${event.code})` : ""}. Reloading this page rejoins ` +
+           `the seat you had here while the room is still up — it is cleaned up a minute or two ` +
+           `after the last player in it went away. If it is gone, the rejoin is refused and the ` +
+           `landing page starts a fresh room.`);
   },
 });
 
 socket
   .on("room_joined", (data) => {
     me = data.you;
-    rememberYou(me.player_id, data.room_state.code);      // written today, read by F4
+    rememberYou(me.player_id, data.room_state.code);      // the seat a later reload will `resume`
     $("roomCode").textContent = data.room_state.code;
     $("lobbyCode").textContent = data.room_state.code;
     $("whoami").textContent = `${me.display_name} · ${me.role}`;
@@ -61,6 +84,12 @@ socket
     lobby.settings({ city: data.room_state.city, rounds: data.room_state.rounds });
     panel("lobby");
     if (waitingForNobody) $("waiting").textContent = "Solo game — press Start game.";
+    // Nothing here knows about rejoining, and that is the point. A `resume` that lands in a room past
+    // LOBBY is followed, on the same socket, by the frame that describes the phase it found — a
+    // `round_started` for a round in progress, a `game_finished` for a finished game (ws.py
+    // `_rehydrate`) — and the handlers below paint it and move the panel. An earlier version of this
+    // handler explained the gap in a stub instead, because the snapshot could not say WHICH flat was
+    // being priced; that gap is closed, so the sentence about it went too.
   })
 
   .on("player_joined", (data) => lobby.player(data))
@@ -107,6 +136,21 @@ socket
   })
 
   .on("error", (data) => {
+    if (resuming && data.code === "NOT_SEATED") {
+      // The seat is gone — the room was reaped after its grace, or sessionStorage is a week old and
+      // points at a room nobody has seen since. This is the one refusal the page can settle by
+      // itself: forget the seat and ask for what the URL actually asked for, which is what the player
+      // pressed. The banner is cleared rather than left standing, because a refusal the client has
+      // already acted on is not news to anybody — the frame stays in the event log regardless, since
+      // every frame is logged on arrival. And the socket is still open, which is what makes the
+      // fallback possible at all: every refusal in protocol.py is an event, not a close.
+      resuming = null;
+      forgetYou();
+      banner("");
+      socket.send(opening.t, opening.data);
+      return;
+    }
+
     banner(`${data.code}: ${data.message}`);
     guess.refused(data.code);
     // The socket is still open — every refusal in protocol.py is an event, not a close — so the seat

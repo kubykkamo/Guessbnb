@@ -61,7 +61,9 @@ export function brief(frame) {
   switch (frame.t) {
     case "room_joined":     return `room ${data.room_state?.code} · you are ${data.you?.role}`;
     case "player_joined":
-    case "player_left":     return String(data.display_name ?? data.player_id ?? "");
+    case "player_left":
+    case "player_reconnected":
+                           return String(data.display_name ?? data.player_id ?? "");
     case "lobby_updated":   return `${data.players?.length ?? "?"} seated · ${JSON.stringify(data.settings)}`;
     case "game_started":    return `${data.rounds_total} rounds in ${data.city}`;
     case "round_started":   return `round ${data.round_no}/${data.rounds_total} token ${data.round} · ` +
@@ -86,11 +88,36 @@ export async function knownCities(fetchImpl = fetch) {
   return (await response.json()).cities ?? [];
 }
 
-// F4 groundwork, and deliberately half a mechanism: the id is WRITTEN here and read nowhere, because
-// `resume` is NOT_YET and writing the reader before the command exists would invent an API. When F4
-// lands, the rejoin is `resume { player_id }` with this value, and the alternative it replaces is a
-// reload that locks a player out of their own game (roadmap #L307). Nothing sensitive: a seat id and
-// a room code, both already on screen.
+// The seat this browser was handed, kept for F4's `resume`. Written on every `room_joined` and read
+// when a socket opens, which is what turns a reload from "you are locked out of your own game"
+// (roadmap #L307) into a rejoin of the seat you already had.
+//
+// The key lives here and nowhere else, because three files would otherwise have to agree on a string
+// — landing.js clears it, room.js reads it, this file writes it.
+//
+// It is a session and not a preference: `sessionStorage` survives a reload and dies with the tab, so
+// closing the tab is a goodbye and reloading is not. Nothing sensitive in it — a seat id and a room
+// code, both already on screen — but since F4 a seat id is what a `resume` is accepted on, so it is
+// now a credential of sorts (OPEN.md Q-013).
+
+const YOU_KEY = "guessbnb.you";
+
 export function rememberYou(playerId, code) {
-  try { sessionStorage.setItem("guessbnb.you", JSON.stringify({ playerId, code })); } catch { /* private mode */ }
+  try { sessionStorage.setItem(YOU_KEY, JSON.stringify({ playerId, code })); } catch { /* private mode */ }
+}
+
+export function readYou() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(YOU_KEY) ?? "null");
+    return saved?.playerId ? saved : null;
+  } catch {
+    return null;              // private mode, or a value another tab half-wrote
+  }
+}
+
+// A deliberate visit to the landing page means a NEW seat, and this is the only thing that makes
+// that true: sessionStorage outlives the game, so without it "Create room" ten minutes after a game
+// would `resume` back into the old room instead of making a new one.
+export function forgetYou() {
+  try { sessionStorage.removeItem(YOU_KEY); } catch { /* private mode */ }
 }

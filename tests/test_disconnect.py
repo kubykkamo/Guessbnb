@@ -16,19 +16,40 @@ Four claims, each on the lowest level that can actually show it:
 
 What is deliberately NOT here: no replay buffer (cut, #L289), no host transfer (cut), no soak and no
 RSS number (cut — nothing in either requirements file can read another process's memory). `resume`
-answers with a snapshot and never with missed frames, and `last_seq` is accepted by `protocol.py` and
-read by nobody, which is the reduced scope rather than an omission.
+answers with a snapshot plus the ONE frame that describes the phase it found, never with the range of
+frames the player missed — `last_seq` is accepted by `protocol.py` and read by nobody, which is the
+reduced scope rather than an omission.
 """
 
 import asyncio
+import time
 
 from src.game.bus import InProcessBus
 from src.game.room import RoomSupervisor
 from src.game.state import (PeerLeft, PeerReconnected, Player, PlayerLeft, PlayerReconnected, Room)
+from src.models.listing_public import ListingPublic
 from tests.conftest import FakeClock, StubActor, Tap
 from tests.test_game_flow import first_round, press_on
+from tests.wsclient import assert_no_price_leak
 from tests.wsclient import connect as ws_connect      # `connect` here means the socket
-from tests.wsclient import join_room, send
+from tests.wsclient import join_room, recv, send
+
+
+async def drain(ws, seconds: float = 1.0) -> list[dict]:
+    """Everything that arrives within `seconds`, in arrival order — for when the question is what a
+    socket does NOT get. `wsclient.recv_nothing` asserts total silence, which is the wrong shape here:
+    the peers of a returning player SHOULD hear `player_reconnected`, they just must not hear a second
+    `round_started` that was addressed to somebody else.
+    """
+    got, end = [], time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            return got
+        try:
+            got.append(await recv(ws, timeout=left))
+        except AssertionError:          # recv's own deadline message; the window simply closed
+            return got
 
 GRACE = 90_000      # ms. Written out rather than imported from config so these windows cannot shrink
                     # below the shipped one without someone having to decide to do it.
@@ -311,3 +332,112 @@ async def test_resume_for_a_seat_that_is_not_there_names_the_seat(live):
         # Still on the wire, and free to sit in a real room afterwards: a refusal that ended the
         # connection would turn a stale id into a player who cannot get in at all.
         await open_room(ws, tap)
+
+
+# --- 5. the frame that puts the player back INSIDE the round -----------------------------
+
+async def test_a_resumed_player_is_handed_the_round_they_came_back_to(live):
+    """#L213's demo, end to end: "they reconnect with the `player_id` the client kept, and `resume`
+    answers with a snapshot of the round in progress". The snapshot (#L214) can say the round is number
+    1 and which token it wants back; it cannot say WHICH FLAT is being priced, and a player who knows
+    all that and cannot see the listing is a spectator for the rest of the round.
+
+    So `resume` is followed on the same socket by the frame that describes the phase it found, and three
+    things are asserted about it: that it arrives, that it is the same round with the same content, and
+    that it is still redacted — `ListingPublic`'s own field set, with `price` unable to come back inside
+    a key whose keys are pinned. That last half is the reason the re-send goes through `_wire` instead of
+    assembling a payload here: two places that turn a `Listing` into a public listing is two places to
+    get wrong (#L127).
+    """
+    async with ws_connect(live) as first:
+        tap = Tap(first)
+        _code, player_id = await open_room(first, tap)
+        await press_on(tap)
+        opened = await first_round(tap)
+        await first.close()
+
+    async with ws_connect(live) as back:
+        tap = Tap(back)
+        await send(back, "resume", player_id=player_id)
+
+        handed = await tap.until("round_started", "error")
+        assert handed["t"] == "round_started", f"no round was handed over: {handed['data']}"
+        assert tap.seen[0]["t"] == "room_joined", (
+            "the client takes its identity and seat list from the snapshot and paints the round over "
+            f"them, so the order is the contract: {[f['t'] for f in tap.seen]}")
+
+        frame = handed["data"]
+        assert (frame["round_no"], frame["round"]) == (opened["round_no"], opened["round"]), (
+            "a resumed player was handed a different round than the one the snapshot named")
+        assert frame["deadline_ms"] == opened["deadline_ms"], (
+            "the countdown counts down to this number; a newer one would be a round extended by a "
+            "reconnect")
+        assert frame["listing"]["name"] == opened["listing"]["name"], "a different flat"
+        assert frame["photos"] == opened["photos"], "the gallery did not survive the re-send"
+        assert_no_price_leak(frame, "frame[round_started]", top_level_only=("listing",))
+        assert set(frame["listing"]) == set(ListingPublic.model_fields)
+
+        await send(back, "submit_guess", round=frame["round"], price=2600)
+        acked = await tap.until("guess_ack", "error")
+        assert acked["t"] == "guess_ack", f"the handed-over token was not usable: {acked['data']}"
+
+
+async def test_the_replayed_frame_is_addressed_to_the_returner_only(live):
+    """The re-send is private, and `publish` is not involved in building it — which is precisely how a
+    bug like this gets made. Broadcasting it would repaint every other player's screen, reset their
+    photo and their countdown, and hand the listing out again as though the round had restarted.
+
+    So the peer must hear the rejoin (`player_reconnected`, `lobby_updated`) and must not hear a second
+    `round_started`. This is why `drain` exists rather than `recv_nothing`.
+    """
+    async with ws_connect(live) as host_ws, ws_connect(live) as gone_ws:
+        host = Tap(host_ws)
+        code, _host_id = await open_room(host_ws, host)
+        joined = await join_room(gone_ws, code, "briefly away")
+        peer_id = joined["data"]["you"]["player_id"]
+
+        await press_on(host)
+        await host.until("round_started")
+        await gone_ws.close()
+        await host.until("player_left")
+
+        async with ws_connect(live) as back:
+            tap = Tap(back)
+            await send(back, "resume", player_id=peer_id)
+            handed = await tap.until("round_started", "error")
+            assert handed["t"] == "round_started", handed
+
+            heard = [frame["t"] for frame in await drain(host_ws, 1.0)]
+            assert "player_reconnected" in heard, f"the room never learned: {heard}"
+            assert "round_started" not in heard, f"a private re-send reached the room: {heard}"
+
+
+async def test_a_player_who_returns_to_a_finished_game_sees_the_results(live):
+    """A finished room is not reaped the moment it ends, so `resume` can land in `GAME_OVER`, and a
+    client parked in the lobby of a game that already finished is worse than no rejoin at all.
+    `game_finished` is rebuilt from the same standings the last `_advance` handed out, so the returning
+    player sees the table they earned — and `persisted=False` still says the write does not exist (F6).
+    """
+    async with ws_connect(live) as first:
+        tap = Tap(first)
+        _code, player_id = await open_room(first, tap)
+        await send(first, "set_settings", city="Prague", rounds=3)
+        await send(first, "start_game")
+
+        for _round in range(3):
+            opened = await tap.until("round_started", "error")
+            assert "round" in opened["data"], f"start_game was refused: {opened['data']}"
+            await send(first, "submit_guess", round=opened["data"]["round"], price=1500)
+            await tap.until("round_ended")
+            await send(first, "next_round")     # shortens the reveal; the 8 s timer is only a floor
+        finished = (await tap.until("game_finished", within=10))["data"]
+        await first.close()
+
+    async with ws_connect(live) as back:
+        tap = Tap(back)
+        await send(back, "resume", player_id=player_id)
+
+        again = await tap.until("game_finished", "error", within=4)
+        assert again["t"] == "game_finished", f"a finished room handed nothing back: {again['data']}"
+        assert tap.seen[0]["data"]["room_state"]["phase"] == "GAME_OVER", tap.seen[0]["data"]
+        assert again["data"]["standings"] == finished["standings"], "the table changed after it ended"

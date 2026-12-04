@@ -1,19 +1,26 @@
 <!doctype html>
-<!-- index.html — the landing screen, self-contained: CSS inline, script inline, zero asset requests.
+<!-- index.html — the landing screen: its markup and its CSS here, its script in /static/js/landing.js.
 
-     Everything the other screens load separately is inlined here: the CSS is the subset this page
-     the script has no imports because a file you double-click cannot resolve them. That is the whole
-     needs and the script has no imports, so it also opens by double-click. That is the point, and it
-     is why this file is the ONLY copy of the landing screen: a second standalone copy is how the
-     markup ends up living in two places and drifting.
+     The stylesheet stayed inline because it is the subset this page uses and nothing else asks for
+     it. The script did not, because "needs no imports" was never a reason to keep a screen's logic
+     inside its markup; `landing.js` imports `forgetYou` from `ws.js`, which is what keeps the
+     sessionStorage key of a seat in exactly one file instead of two.
 
-     This IS the served landing page: main.py mounts src/templates at "/", so `/` resolves here and
-     the buttons below hand off to /room.html. The room's own code lives in src/static/js/ and its
-     stylesheet in src/static/css/app.css; this page asks for neither, which is why it works offline.
+     The consequence is stated rather than glossed: this page now needs the server for its buttons to
+     work. That retires the "opens by double-click, zero asset requests" property the first version of
+     this file was built around — and a module could not load over `file://` anyway, so the property
+     was already gone the moment the script left the page. What replaced it is one copy of one screen:
+     this file, served at `/` by main.py's mount, with no second copy at the repository root to drift.
 
-     It is a vanilla-JS shell per Guessbnb.docx ("čistě na Vanilla JS"), and it sends nothing: the
-     buttons hand off by URL, because opening a socket just to create_room and close it would seat a
-     player and then leave a ghost behind (see src/static/js/room.js for the socket that does the work).
+     `#offline` below ships VISIBLE and landing.js hides it. That inversion is the whole point: a page
+     whose script never arrived has then said so, instead of offering buttons that do nothing — the one
+     wrong answer the roadmap names (#L307).
+
+     It is a vanilla-JS shell per Guessbnb.docx ("čistě na Vanilla JS"), and it still sends nothing:
+     the buttons hand off by URL, because opening a socket just to create_room and then hang up would
+     seat a player and leave a ghost behind — and since F4 a ghost holds its seat, holds a score, and
+     holds the room alive through a whole grace window (config.ROOM_GRACE_SECONDS). The socket that
+     does the real work is room.js's.
 -->
 <html lang="en">
 <head>
@@ -67,8 +74,10 @@
     <p class="tagline">Guess the price and beat your friends!</p>
   </header>
 
-  <p id="offline" hidden>This is a static mock opened straight from disk — there is no server behind
-    these buttons. Run <code>uvicorn src.api.main:app --reload</code> and open the served page.</p>
+  <!-- Visible by default, and hidden by /static/js/landing.js — see this file's header. -->
+  <p id="offline">These buttons need the served app: this page's script is loaded from
+    <code>/static/js/landing.js</code>, and without it nothing here is wired up. Run
+    <code>uvicorn src.api.main:app --reload</code> and open the page the server serves.</p>
 
   <p id="error" class="error" role="status" hidden></p>
 
@@ -99,41 +108,8 @@
   <p class="hint">The name is what other seats see, 1–24 characters.</p>
 </main>
 
-<script>
-  const $ = (id) => document.getElementById(id);
-  const show = (message) => { $("error").textContent = message; $("error").hidden = !message; };
-
-  // No server, no pretending. The buttons below would navigate to /room.html, which does not exist
-  // on file://, so a mock that looked alive would be the one thing the roadmap rules out (#L307).
-  const SERVED = location.protocol !== "file:";
-  $("offline").hidden = SERVED;
-
-  const displayName = () => {
-    const name = $("name").value.trim();
-    if (!name) { show("Pick a name first — the server requires one."); $("name").focus(); return null; }
-    if (name.length > 24) { show("24 characters at most."); return null; }
-    show("");
-    return name;
-  };
-
-  const go = (query) => { location.href = `/room.html?${query}`; };
-
-  $("create").onclick = () => { const name = displayName(); if (name) go(`new=1&name=${encodeURIComponent(name)}`); };
-  $("solo").onclick   = () => { const name = displayName(); if (name) go(`new=1&solo=1&name=${encodeURIComponent(name)}`); };
-
-  $("join").onclick = () => {
-    const name = displayName();
-    const code = $("code").value.trim().toUpperCase();
-    if (!name) return;
-    // 4–8 characters is a shape check on a code we mint as 6; the real answer is the server's
-    // NOT_IN_ROOM error frame, which arrives with the socket still open.
-    if (!/^[A-Z0-9]{4,8}$/.test(code)) { show("A room code is 4–8 letters or digits."); return; }
-    go(`code=${code}&name=${encodeURIComponent(name)}`);
-  };
-
-  for (const id of ["code", "name"]) {
-    $(id).addEventListener("keydown", (event) => { if (event.key === "Enter") $("join").click(); });
-  }
-</script>
+<!-- At the end of <body> so the elements exist by the time landing.js reaches for them. A module is
+     deferred anyway; the position is for the reader, and it matches room.html. -->
+<script type="module" src="/static/js/landing.js"></script>
 </body>
 </html>
