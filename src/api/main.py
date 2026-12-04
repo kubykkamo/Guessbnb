@@ -6,6 +6,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from src.game.bus import InProcessBus
+from src.game.room import RoomSupervisor
 from src.repositories import listing_repository
 from src.repositories.db import connect
 
@@ -13,16 +14,27 @@ from src.repositories.db import connect
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    
+
     app.state.conn = await connect() #db connection
     app.state.bus = InProcessBus()
     app.state.rooms = {}
     app.state.seqs = {}   # room_code -> last event number (#L94); see api/ws.py _next_seq
     app.state.actors = {}
-    
+
+    # #L166 asked for this on app.state back in F0 and F1..F3 got by without it. Built AFTER the
+    # four registries because it is handed them by reference — it reaps rooms out of them, and it
+    # must be looking at the same dicts ws.py writes to, not copies.
+    app.state.supervisor = RoomSupervisor(app.state.rooms, app.state.actors,
+                                          app.state.seqs, app.state.bus)
+    app.state.supervisor.start()
+
     try:
         yield
     finally:
+        # Before the DB: `shutdown` stops the sweep and every room task, and a room task torn down
+        # after the connection is closed would be an actor failing on its way out. F6's SIGTERM
+        # handler belongs here too, with a `room_closed` for each room (#L75).
+        app.state.supervisor.shutdown()
         await app.state.conn.close()
 
 

@@ -11,10 +11,12 @@ Still absent, each owed to a step that is named rather than guessed at:
   * write() assumes it owns the socket's goodbye. If the socket dies while an event is queued,
     send_text raises and the exception travels out through asyncio.wait's task.result() —
     uvicorn logs a 500 and the client sees 1006 where a quiet return would do.
-  * RoomSupervisor, promised on app.state by #L166 and never built: nothing reaps a ghost seat
-    or a room task whose last player left. Idle cleanup is F4. MAX_PLAYERS counts *connected*
-    players, so ghosts can no longer lock a room against joins — they still hold a seat, and
-    in a game, a score.
+  * RoomSupervisor is built (F4) and lives in game/room.py, on app.state as #L166 asked. It reaps a
+    room once nothing in it is connected, after the grace window a departed player has to `resume`.
+    What it deliberately does NOT do is drop a ghost seat out of a room that still has somebody in
+    it: #L214 wants the round to evaluate "with a ghost seat in the roster", so a ghost keeps its
+    seat, keeps scoring 0 for the rounds it misses and appears in the results. MAX_PLAYERS counts
+    *connected* players (#L351), which is what stops those ghosts locking the room against joins.
   * 4003 is wired and correct but unreachable in F2 — no F2 command leaves LOBBY. Proven at
     Room level until F3, per the 4003 paradox in f2_steps.md step 6.
 """
@@ -35,12 +37,14 @@ from src.game.protocol import (
     decode_command, encode, EvtPlayerLeft, EvtRoomClosed, RoomClosedPayload,
     EvtGameStarted, GameStartedPayload, EvtRoundStarted, RoundStartedPayload,
     CmdSubmitGuess, EvtGuessAck, GuessAckPayload, EvtGuessCount, GuessCountPayload,
-    EvtRoundEnded, RoundEndedPayload, CmdNextRound, EvtGameFinished, GameFinishedPayload
+    EvtRoundEnded, RoundEndedPayload, CmdNextRound, EvtGameFinished, GameFinishedPayload,
+    CmdResume, EvtPlayerReconnected
 )
 from src.game.selection import NotEnoughListings, select_game_listings
 from src.game.state import (GameFinished, GameStarted, GuessAck, GuessCount, NextRound, Phase,
                             Player, Room, RoundEnded, RoundStarted, SetSettings, LobbyUpdated,
-                            Error, PeerLeft, PlayerLeft, StartGame, SubmitGuess)
+                            Error, PeerLeft, PeerReconnected, PlayerLeft, PlayerReconnected,
+                            StartGame, SubmitGuess)
 from src.models.listing_public import ListingPublic
 
 router = APIRouter()
@@ -97,25 +101,63 @@ def _snapshot(room: Room) -> dict:
     vars(room) would ship draw and listing — every remaining price in the game — plus
     guesses, which #L127 withholds even in guess_count. Those three are absent because
     this function never names them: a field added to Room stays invisible here until
-    added by hand. That is also what makes it safe to reuse as F4's resume fallback
-    ("if they slipped out, a full room_state snapshot is sent").
+    added by hand. That is what makes it safe to reuse as the answer to `resume`, which
+    is what F4 now does with it — the sentence this docstring used to predict.
     """
     return {
         "code": room.room_code,
         "phase": room.phase.value,
         "city": room.city,
         "rounds": room.rounds_total,
+        # Added by F4 because #L214 names all three: "resume returns the phase, round number and
+        # round token the player is actually in". `phase` was already here. Neither of these two is
+        # a secret — the token went out on `round_started` and has to come back on every guess
+        # (#L7) — and together with `phase` they are what lets a returning player know which round
+        # they are in well enough to guess in it, instead of guessing blind and eating STALE_ROUND.
+        #
+        # The round's LISTING and its deadline are deliberately not here. #L213 asks for
+        # `_snapshot(room)`, which is a room and not a round, and a snapshot that starts carrying a
+        # listing is a second redaction boundary to get right next to the one real one (#L127). So a
+        # player who comes back mid-round sees the roster and the phase, and learns the rest from the
+        # round's own next frame. Recorded as Q-012 rather than patched sideways into the snapshot.
+        "round_no": room.round_no,
+        "round_token": room.round_token,
         "players": [
             _player_dict(p) for p in room.players.values()
         ],
     }
 
 
+def _find_seat(app, player_id: str) -> tuple[Room, Player] | None:
+    """The room holding this seat id, if any room holds it.
+
+    A scan, and deliberately. `resume` carries no room code: #L213 says the player reconnects "with
+    the `player_id` the client kept", and ws.js wrote down the same promise before this command
+    existed (`resume { player_id }`, ws.js's note above `rememberYou`). So either the frame grows a
+    field the spec does not have, or a `player_id -> room_code` index is added and becomes a fifth
+    thing to keep in sync — written on every seat, dropped on every reap, and wrong for the whole
+    life of any bug found in either place. Rooms are few, resumes are rare, and a uuid4 cannot be in
+    two rooms at once, so the scan is exact, needs no state and cannot drift.
+
+    This is also the whole of F4's seat authentication, and it deserves to be said out loud rather
+    than left as an absence: a player_id is a bearer credential nobody proved possession of, and
+    DEV_AUTH is F6 (#L168), so there is nothing yet to check `ResumePayload.token` against. Anyone
+    who guessed a live uuid4 could sit in that seat and watch. Q-013.
+    """
+    for room in app.state.rooms.values():
+        if (player := room.players.get(player_id)) is not None:
+            return room, player
+    return None
+
+
 def _next_seq(app, code: str) -> int:
     """The room's monotonic event number (#L94).
 
-    Nothing reads it until resume in F4, whose acceptance is "0 duplicate seq, 0 gaps"
-    (#L214) — cheap only if the counter exists from the first event (trap #2).
+    Still nothing reads it, and F4 did not change that: the acceptance that would have read it —
+    "0 duplicate seq, 0 gaps" — went out with the replay buffer on 2026-11-29 (#L289), and
+    `resume` answers with a snapshot instead of a replay, so it never looks at the `last_seq` the
+    client sends. The counter stays because it is free and because #L211 wants it minted from the
+    first event: it is how a future client finds out it missed something.
 
     It sits on app.state.seqs and not in the bus, even though the bus is where step 3 said it
     would go: the registry is still flat (see bus.py's KNOWN LIMIT), so moving a per-room
@@ -174,6 +216,16 @@ def _wire(app, room, event):            # state.py event -> wire model, the #L24
         case PlayerLeft(player_id=pid, display_name=dn):
             return EvtPlayerLeft(seq=_next_seq(app, room.room_code),
                                  data=PlayerPayload(player_id=pid,display_name=dn))
+        case PlayerReconnected(player_id=pid, display_name=dn):
+            # The frame #L123 lists and protocol.py has carried since F2 with nothing sending it.
+            # Broadcast, not private: the room is who needs to know. It reaches the returning player
+            # too — they are registered by now — which is one duplicate line in a client that has no
+            # handler for it and shows it in its event log. join_room avoids that with `exclude` at
+            # its own call site; there is no call site to exclude from here, because the actor is
+            # what noticed, and teaching `publish` to know who asked would be a parameter for one
+            # frame nobody renders.
+            return EvtPlayerReconnected(seq=_next_seq(app, room.room_code),
+                                        data=PlayerPayload(player_id=pid, display_name=dn))
         case GameStarted(rounds_total=rt, city=city):
             return EvtGameStarted(seq=_next_seq(app, room.room_code),
                                   data=GameStartedPayload(rounds_total=rt, city=city))
@@ -427,14 +479,18 @@ async def read(ws: WebSocket, connection: dict) -> None:
                         seq=_next_seq(ws.app, code),
                         data=RoomClosedPayload(reason="closed_by_host")))
                     
-                    actor = ws.app.state.actors.pop(code, None)
-                    if actor is not None:
-                        actor.stop()
+                    # One call, not three pops. #L75 says the supervisor kills actors "after a TTL
+                    # AND on close_room", so both routes run the same teardown and cannot drift apart
+                    # — and F6's SIGTERM path gets the same one line for free.
+                    #
+                    # `room_closed` is broadcast first for the reader, not for the machine: reap
+                    # unregisters these seats, but unregistering removes the ROUTE to a queue, not
+                    # what is already sitting in it, and write() was handed the queue object itself
+                    # when the socket opened. So the frame the line above queued still reaches every
+                    # socket of this room. (Checked rather than assumed — the same property is what
+                    # makes the successor test in the endpoint's finally work.)
+                    ws.app.state.supervisor.reap(code)
 
-                    ws.app.state.rooms.pop(code, None)
-                    
-                    ws.app.state.seqs.pop(code, None)
-                    
             case CmdStartGame():
                 if room is None:
                     q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
@@ -460,10 +516,47 @@ async def read(ws: WebSocket, connection: dict) -> None:
                         )
                     
                                                                     
+            # F4's rejoin (#L213). Everything the returning player needs is already on the frame:
+            # the seat id they kept. Which room that seat is in is the server's to know, not
+            # theirs to say — see _find_seat.
+            case CmdResume(data=d):
+                if room is not None:
+                    q.put_nowait(_refuse("ALREADY_SEATED", "this socket already holds a seat"))
+                elif (found := _find_seat(ws.app, d.player_id)) is None:
+                    # The common way here is not an attacker, it is a stale sessionStorage entry a
+                    # week old, pointing at a room the supervisor reaped. Say which half is missing:
+                    # the code is remembered client-side, so "no such seat in any room" is the true
+                    # sentence and "no such room" would be a lie about a room we never looked up.
+                    q.put_nowait(_refuse("NOT_SEATED", f"no seat {d.player_id} in any room"))
+                else:
+                    room, me = found
+                    connection["player_id"] = me.player_id
+                    connection["room_code"] = room.room_code
+
+                    # Registered BEFORE the command goes in, so the announcement the actor makes
+                    # cannot overtake the queue meant to receive it — the ordering join_room uses for
+                    # the same reason (a queue registered after its first send misses its own
+                    # room_joined). The seat's old queue was unregistered by the socket that died,
+                    # or is superseded right here; either way this id now points at THIS queue, which
+                    # is also what the endpoint's finally checks before it tears the seat down.
+                    ws.app.state.bus.register(room.room_code, me.player_id, q)
+                    # connected=True happens in state.py, through the room's own queue, because
+                    # that is F2 step 5's rule (#L191) and `PeerLeft` already obeys it.
+                    _send_to_room(ws, room, PeerReconnected(player_id=me.player_id))
+
+                    # The acceptance bullet, on the wire (#L214): phase, round number and round
+                    # token, from `_snapshot(room)` — the frame the card names, on the one channel
+                    # that carries a snapshot. Put on this socket's queue rather than broadcast,
+                    # because a resume is a question one player asked; the REST of the room learns
+                    # from the `player_reconnected` the actor emits behind this. `room_joined` and not
+                    # a new `resumed` event because the client already knows how to read this one, and
+                    # inventing a frame would have meant writing the client first.
+                    q.put_nowait(_joined(ws.app, room, me))
+
             # Everything left on the wire belongs to a later phase, and is told so rather than
-            # going quietly: resume is F4's reduced rejoin, token_refresh is F5's seat upgrade.
-            # The game's own four commands are all wired as of F3 step 6 — if one of them ever
-            # lands here again, the game silently stopped working, so this is worth a look.
+            # going quietly: token_refresh is F5's seat upgrade. `resume` left this list in F4. The
+            # game's own four commands are all wired as of F3 step 6 — if one of them ever lands
+            # here again, the game silently stopped working, so this is worth a look.
             case _ as later:
                 q.put_nowait(_refuse(
                     "NOT_YET", f"{type(later).__name__} is wired in a later step"))
@@ -526,8 +619,28 @@ async def ws_endpoint(ws: WebSocket) -> None:
         read_task.cancel()
         pid = connection["player_id"]
         code = connection["room_code"]
-        if pid is not None and code is not None:
+
+        # Does this socket still speak for the seat? F4 is what turned that into a real question with
+        # a real second answer. A player reloading opens their next socket BEFORE the server has
+        # noticed this one died — a browser does not wait for a close handshake it can avoid — so the
+        # successor's `resume` may already have registered its queue and marked the seat connected.
+        # Tearing down regardless would unregister the NEW queue and send a `PeerLeft` for a player
+        # sitting right there: the reload would eat itself, and the symptom would be a room that
+        # thinks everyone left. Whoever holds the queue answers for the seat; a superseded socket
+        # says nothing at all.
+        #
+        # `.get(code, {})` and not `bus.rooms[code]` on purpose: the bus is a defaultdict, so
+        # indexing it here would recreate the empty room entry this file just deleted.
+        owns_seat = (pid is not None and code is not None
+                     and ws.app.state.bus.rooms.get(code, {}).get(pid) is connection["queue"])
+        if owns_seat:
             ws.app.state.bus.unregister(code, pid)
 
-        if pid is not None and code in ws.app.state.actors:
+        # The same guard covers the tidy `leave_room` exit, which unregisters and sends its own
+        # PeerLeft a few lines above: by here the seat is not ours any more, so the endpoint used to
+        # send a second PeerLeft for every deliberate leave. state.py swallowed it (a seat that is
+        # already disconnected answers with nothing), which is why it never showed up as a bug — but
+        # "harmless because the receiver ignores it" is not a design, it is a coincidence with a
+        # comment on it.
+        if owns_seat and code in ws.app.state.actors:
             ws.app.state.actors[code].submit(PeerLeft(player_id=pid))

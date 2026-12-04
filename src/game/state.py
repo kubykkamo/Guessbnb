@@ -73,10 +73,26 @@ class DeadlineReached:           # minted by the actor loop, never by a client
 class PeerLeft:
     player_id: str
 
+@dataclass(frozen=True)
+class PeerReconnected:
+    """F4's other half of `PeerLeft`: the seat came back on a new socket.
+
+    A command and not `player.connected = True` written from the endpoint, for the reason #L191
+    records — only the room's own task touches state, and F2 step 5 paid for that rule once already.
+    """
+    player_id: str
+
 # --- EVENTS ---
 
 @dataclass(frozen=True)
 class PlayerLeft:
+    player_id: str
+    display_name: str
+
+@dataclass(frozen=True)
+class PlayerReconnected:
+    """Announces the return. The wire frame is `player_reconnected`, which #L123 already lists and
+    protocol.py has carried unused since F2 (its note names F4 as the third user of PlayerPayload)."""
     player_id: str
     display_name: str
 
@@ -180,6 +196,29 @@ class Room:
                 p = self.players[pid]
                 p.connected = False
                 return [PlayerLeft(p.player_id, p.display_name)]
+            case PeerReconnected(player_id=pid):
+                if pid not in self.players or self.players[pid].connected:
+                    return []      # the seat never left, or never existed. Silent for PeerLeft's
+                                   # reason, which cuts both ways here: a reload that races its own
+                                   # reconnect can resume twice, and the second one must not
+                                   # announce a player who is already sitting there.
+                p = self.players[pid]
+                p.connected = True
+                # Two frames, and the second is not decoration. Nothing else moves — what they
+                # missed is not replayed (#L289 cut the buffer) — but `_waiting()` counts them again
+                # from this instant, so a round that was about to close without them now waits for
+                # their guess. That is the game being correct, not a side effect: they are back.
+                #
+                # `player_reconnected` says WHO is back; the roster every client is holding still
+                # says this seat is NOT, because the last thing any of them saw about it was
+                # `player_left`. `lobby_updated` is the frame that carries a roster, so it is the
+                # frame that corrects it — for the returning player too, whose own `room_joined`
+                # snapshot was built a beat earlier in the same read() turn, before this command came
+                # off the queue. Without it a client that renders `connected` draws the player into
+                # their own lobby as a ghost.
+                return [PlayerReconnected(p.player_id, p.display_name),
+                        LobbyUpdated(self._roster(),
+                                     {"city": self.city, "rounds": self.rounds_total})]
             case _:
                 return [Error("UNKNOWN_COMMAND", type(cmd).__name__)]
 

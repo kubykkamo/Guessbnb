@@ -35,9 +35,23 @@ class JoinRoomPayload(BaseModel):
 
 
 class ResumePayload(BaseModel):
+    """F4 as reduced on 2026-11-29 (#L213): a resume is **the seat id the client kept**, and the
+    only required field is therefore the seat id.
+
+    The other two were written for the design that got cut and cannot be dropped, only demoted —
+    as long as either was required, the frame the card's own demo needs could not be sent at all:
+
+      * `token` was required, and there are no tokens. DEV_AUTH is F6 (#L168's stub), so every
+        player today is a guest with none. It stays, optional, for F6 to start CHECKING rather
+        than to start carrying: until then a `player_id` is the only claim a seat can make, and
+        it is a weak one (see api/ws.py `_find_seat`).
+      * `last_seq` was the replay buffer's cursor and nothing reads it — #L211: "only its consumer
+        is gone". Kept with a default so a client that does not know about it still parses, and so
+        adding a buffer later changes no frame.
+    """
     player_id: str = Field(..., min_length=1, max_length=36, description="Seat handed out by room_joined; picked limit")
-    token: str = Field(..., min_length=1, max_length=2048, description="Auth0 token of that seat")
-    last_seq: int = Field(..., ge=0, description="Last room event number the client saw")
+    token: str | None = Field(None, max_length=2048, description="Auth0 token of that seat. Unused until F6 — a guest has none")
+    last_seq: int = Field(0, ge=0, description="Last room event number the client saw. Nothing reads it; the replay buffer it was for was cut (#L289)")
 
 
 class SetSettingsPayload(BaseModel):

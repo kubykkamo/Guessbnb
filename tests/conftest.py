@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from src.api.main import app
 from src.config import PRICE_BAND
 from src.game.state import Player, Room
+from tests.wsclient import recv          # used by Tap, which F4 moved in from test_game_flow
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -64,6 +65,60 @@ async def seed_city(conn, city: str, n: int, *, first_price: float = 900.0, phot
                 "INSERT INTO photos (listing_id, image_url, display_order) VALUES (?, ?, ?)",
                 (listing_id, f"https://r2.test/{city.lower()}-{i}-{order}.jpg", order))
     await conn.commit()
+
+
+class Tap:
+    """A `live` socket that reads forward to the frame it wants and remembers the rest. Having a
+    deadline is the entire reason it exists.
+
+    Moved here from `test_game_flow.py` by F4, which is its second user — the same move
+    `CountingConn`'s note above asks for rather than writing the meter twice.
+
+    Reading forward rather than expecting an exact sequence is deliberate: `guess_ack` and
+    `guess_count` for one guess are ordered per recipient, not globally, so a test that pinned the
+    order would be testing the bus's queueing rather than the game. What is NOT tolerant is the
+    absence of the frame — that fails here, naming every frame it did see.
+
+    Which fixture the caller is on is not a preference. A `TestClient` read is a blocking call with
+    NO timeout, so when a mutation check neutered `state.py`'s token guard, test_game_flow HUNG for
+    ninety seconds instead of failing: a refused guess stops producing frames, and "no frame will
+    ever come" is invisible to a reader that has none. `live` + this fail in seconds and name what
+    they saw, which is why conftest built that second world at all (devlog `2026-11-29-04`,
+    twenty-two minutes of nothing).
+    """
+
+    def __init__(self, ws):
+        self.ws, self.seen = ws, []
+
+    async def until(self, *wanted, within: float = 6.0) -> dict:
+        deadline = time.monotonic() + within
+        while True:
+            event = await recv(self.ws, timeout=max(0.1, deadline - time.monotonic()))
+            self.seen.append(event)
+            if event["t"] in wanted:
+                return event
+            if deadline - time.monotonic() <= 0:
+                raise AssertionError(
+                    f"none of {wanted} within {within}s; saw {[e['t'] for e in self.seen]}")
+
+    def count(self, kind: str) -> int:
+        return sum(1 for event in self.seen if event["t"] == kind)
+
+
+class StubActor:
+    """Just enough of a `RoomActor` for `RoomSupervisor` tests: it records that it was stopped.
+
+    The supervisor's whole job is to reach an actor and stop it, so a fake that cannot answer
+    "were you stopped?" would leave the one thing worth asserting unasserted. It has no queue, no
+    task and no timer, which is also a statement: the supervisor touches none of those, it calls
+    `stop()` and nothing else.
+    """
+
+    def __init__(self):
+        self.stopped = False
+
+    def stop(self) -> None:
+        self.stopped = True
 
 
 class FakeClock():

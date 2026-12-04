@@ -24,7 +24,7 @@ import pytest
 import src.game.state as state
 from src.game.selection import select_game_listings
 from src.repositories.db import connect
-from tests.conftest import CountingConn, seed_city
+from tests.conftest import CountingConn, Tap, seed_city
 from tests.wsclient import connect as ws_connect      # `connect` here means the DB
 from tests.wsclient import create_room, recv, send
 
@@ -159,34 +159,9 @@ async def test_no_listing_is_dealt_twice_in_one_game(db):
 
 # --- 3. a late guess, on the wire ------------------------------------------------------
 
-class Tap:
-    """The same read-forward idea as `Wire`, for a `live` socket — and this one has a deadline.
-
-    Which fixture these two tests sit on is not a preference. A `TestClient` read is a blocking call
-    with no timeout, so when the mutation check neutered `state.py`'s token guard this file HUNG for
-    ninety seconds instead of failing: a refused guess stopped producing frames, and "no frame will
-    ever come" is invisible to a reader that has none. `live` + `wsclient.recv` fail in two seconds
-    and name what they saw, which is the reason conftest built that second world in the first place
-    (devlog `2026-11-29-04`, twenty-two minutes of nothing).
-    """
-
-    def __init__(self, ws):
-        self.ws, self.seen = ws, []
-
-    async def until(self, *wanted, within: float = 6.0) -> dict:
-        deadline = time.monotonic() + within
-        while True:
-            event = await recv(self.ws, timeout=max(0.1, deadline - time.monotonic()))
-            self.seen.append(event)
-            if event["t"] in wanted:
-                return event
-            if deadline - time.monotonic() <= 0:
-                raise AssertionError(
-                    f"none of {wanted} within {within}s; saw {[e['t'] for e in self.seen]}")
-
-    def count(self, kind: str) -> int:
-        return sum(1 for event in self.seen if event["t"] == kind)
-
+# `Tap` — the read-forward reader with a deadline — lives in conftest.py now: F4's disconnect tests
+# needed it, and this file's own predecessor (`CountingConn`) is the precedent for moving a helper
+# to conftest rather than writing the meter twice.
 
 async def press_on(tap: Tap) -> None:
     """Settings, start. The seat is the host too, so `next_round` is legal without a

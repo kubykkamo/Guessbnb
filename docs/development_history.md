@@ -46,6 +46,7 @@ the blocks you need from the template.
 | **3 Nov** | [2026-11-03-scoring.md](devlog/2026-11-03-scoring.md) | `fe12d6d` | F1 | exponential points + first 12 tests, skeleton of `state.py` |
 | **4 Nov** | [2026-11-04-state-machine.md](devlog/2026-11-04-state-machine.md) | `8c8d100` `58714fa` `7e363b8` | F1 | `Room.handle()`, `Clock`, first test of the machine |
 | **5 Nov** | [2026-11-05-f1-tests.md](devlog/2026-11-05-f1-tests.md) | `80d1530` `9bfee1f` `bb948a9` `94740bc` `5f476bb` `a1accfb` `7064d4a` | F1 | acceptance tests T2–T4, pytest from the root, two refactors, one fix |
+| **4 Dec** | [2026-12-04.md](devlog/2026-12-04.md) | not committed | **F4** | `PeerReconnected`, `resume` → snapshot, `RoomSupervisor` at last; one grace number, not two (`D-023`, `D-024`) |
 
 ## Architecture today
 
@@ -74,7 +75,7 @@ have: `ws.py`, `bus.py`, `protocol.py`, `room.py`, `selection.py`,
 | F1 | `scoring`, `state`, tests, `pytest.ini` | 🟡 4 of 6 acceptance criteria |
 | F2 | WS transport, lobby, `InProcessBus` | ⬜ |
 | F3 | `draw_listings` draw, `ListingPublic` | ⬜ |
-| F4 | reconnect, grace period, host transfer | ⬜ |
+| F4 | disconnect, `resume` → snapshot, `RoomSupervisor` + TTL | ✅ as **reduced** 2026-11-29 (#L206): replay buffer, host transfer and soak all cut |
 | F5 | `game_result`, `global_score`, leaderboard | ⬜ |
 | F6 | Auth0, Docker, `SIGTERM` | ⬜ |
 
