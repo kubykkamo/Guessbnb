@@ -42,6 +42,13 @@ class Player:
     is_host: bool = False
     connected: bool = True
     score: int = 0
+    # The account behind the seat, or None for a guest. Nothing sets it yet: a socket only learns an
+    # account from a token, and DEV_AUTH is F6 (#L168), so every player today is a guest and F5's
+    # write therefore persists nobody — which is exactly #L223's "a host without auth0_id doesn't get
+    # persisted to the DB", arrived at by having no auth0_id at all rather than by a guard. F6 fills
+    # this in at seating (and `token_refresh` upgrades it mid-game); `game_result` writes a row for
+    # every seat where it is set, so the mechanism is complete and tested before the account exists.
+    user_id: int | None = None
 # --- COMMANDS (in-process; wire models arrive in F2/protocol.py) ---
 
 @dataclass(frozen=True)
@@ -66,12 +73,26 @@ class NextRound:
     player_id: str
 
 @dataclass(frozen=True)
+class RestartGame:
+    """#L221's transition and the docx's "Po ukončení hry má Host možnost spustit hru znovu". F1 never
+    built it; the command exists on the wire from F5 so the host has a way to ask."""
+    player_id: str
+
+@dataclass(frozen=True)
 class DeadlineReached:           # minted by the actor loop, never by a client
     token: int
 
 @dataclass(frozen=True)
 class PeerLeft:
     player_id: str
+    deliberate: bool = False
+    """`leave_room` says True, the endpoint's finally says False, and the difference is the crown.
+
+    A deliberate leave by the host leaves the room HOSTLESS (#L223: "host leaves mid-game and the game
+    plays on hostless"), because they asked to stop being in it. A vanished socket does NOT strip it:
+    F4 gives that player up to `ROOM_GRACE_SECONDS` to `resume` back into the same seat, and a train
+    going through a tunnel would otherwise hand the room's rights to a stranger.
+    """
 
 @dataclass(frozen=True)
 class PeerReconnected:
@@ -151,6 +172,13 @@ class Room:
     phase: Phase = Phase.LOBBY
     city: str | None = None
     rounds_total: int = 5        # default per Sequential.drawio, range ROUNDS_RANGE
+    # Which game THIS room is playing: 1 for the first, +1 for every `start_game` after a
+    # `restart_game`. It is half of `game_result`'s idempotency key (room_code, game_no, user_id), and
+    # that is why it lives on the room rather than being read back with MAX(game_no)+1 at write time:
+    # derived that way, a retry of a game that had already been written would land on the NEXT number
+    # and insert a second copy of the same scores. The room knows which game it is on; the database
+    # finds out from the row.
+    game_no: int = 0
     round_no: int = 0
     round_token: int = 0
     deadline_ms: int | None = None
@@ -189,13 +217,20 @@ class Room:
                 if token != self.round_token:
                     return []          # stale timer - discard, do not error a client
                 return self._deadline()
-            case PeerLeft(player_id=pid):
+            case PeerLeft(player_id=pid, deliberate=by_choice):
                 if pid not in self.players or not self.players[pid].connected:
                     return []      # unknown seat, or already left — leave_room and the endpoint's
                                    # finally both send PeerLeft, so the second one must be silent
                 p = self.players[pid]
                 p.connected = False
+                if by_choice and p.is_host:
+                    p.is_host = False      # hostless now (#L223); a crash does not do this
                 return [PlayerLeft(p.player_id, p.display_name)]
+
+            case RestartGame(player_id=pid):
+                if err := self._require_phase(phase=Phase.GAME_OVER): return [err]
+                if err := self._require_host(pid): return [err]
+                return self._restart_game()
             case PeerReconnected(player_id=pid):
                 if pid not in self.players or self.players[pid].connected:
                     return []      # the seat never left, or never existed. Silent for PeerLeft's
@@ -251,6 +286,7 @@ class Room:
     def _start_game(self, listings: list[Listing]) -> list:
         self.phase = Phase.STARTING        # #L82, crossed within this one call
         self.draw = list(listings)
+        self.game_no += 1                  # part of the persistence key; see the field
         self.round_no = 0
         return [GameStarted(self.rounds_total, self.city), *self._open_round()]
 
@@ -309,6 +345,30 @@ class Room:
             self.deadline_ms = None
             return [GameFinished(self._standings())]
         return self._open_round()
+
+    def _restart_game(self) -> list:
+        """GAME_OVER → LOBBY: same players, same settings, scores back to zero (#L221, and the docx's
+        *"místnost i hráči budou přesunuti zpět do Lobby"*).
+
+        What is deliberately NOT reset is `round_token`. `_open_round` hands out token+1 and the check in
+        `_submit_guess` is the only thing between a stale guess and a scored one (#L171): wind the
+        counter back and a guess held over from the LAST game would be valid in the FIRST round of this
+        one, because both are round 1 carrying token 1. Monotonic for the life of the room is the whole
+        point of the field (#L7), and this transition is the first thing that could have tempted anyone
+        to rewind it. `round_no` does reset — it counts rounds of the game being played, which is what
+        the clients print — and the draw goes with it, since the next `start_game` deals a new one.
+
+        One `lobby_updated`, not a new event type: the roster is what changed (every score is 0), and the
+        frame that carries a roster already exists.
+        """
+        self.phase = Phase.LOBBY
+        self.round_no = 0
+        self.deadline_ms = None
+        self.draw, self.guesses = [], {}
+        self.listing, self.photos = None, []
+        for p in self.players.values():
+            p.score = 0
+        return [LobbyUpdated(self._roster(), {"city": self.city, "rounds": self.rounds_total})]
 
     # --- read-only helpers ---
 

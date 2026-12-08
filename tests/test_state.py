@@ -1,7 +1,8 @@
 import itertools
 from pprint import pprint
 from src.game.state import SubmitGuess, RoundEnded, RoundStarted, StartGame, DeadlineReached, \
-    GameFinished, Phase, SetSettings, NextRound
+    GameFinished, Phase, SetSettings, NextRound, \
+    LobbyUpdated, PeerLeft, PeerReconnected, PlayerLeft, RestartGame
 from src.models import Listing, Photo
 
 _ids = itertools.count(1)
@@ -314,5 +315,180 @@ async def test_a_round_carries_its_listing_and_its_gallery(room_with_two_players
     # removes it on the way to a socket (step 0). A test that asserts the secret EXISTS is as
     # important as the one that asserts it is absent, or someone "fixes" this by dropping it here.
     assert started.listing.price == 1700
+
+
+# --- F5 step 2: what the room has to remember after a game ------------------------------
+#
+# `restart_game` is a transition F1 never built and #L104 says was called three names in three places
+# until the roadmap noticed. Everything below reaches GAME_OVER through the front door rather than by
+# assigning `phase`, for P-021's reason and a second one: a room teleported into GAME_OVER proves
+# nothing about the state a restart has to LEAVE behind.
+
+async def to_game_over(room, prices=(1700,)):
+    """A short game, played properly: every round guessed by both seats, the reveal skipped with
+    `next_round` rather than waited out. Returns the events of the last handle()."""
+    await room.handle(SetSettings(player_id="p1", city="Brno", rounds=len(prices)))
+    await room.handle(StartGame(player_id="p1",
+                                listings=[drawn_listing(p, "Brno") for p in prices]))
+    events: list = []
+    for _round in prices:
+        await room.handle(SubmitGuess(player_id="p1", round=room.round_token, price=1800))
+        await room.handle(SubmitGuess(player_id="p2", round=room.round_token, price=2000))
+        events = await room.handle(NextRound(player_id="p1"))
+    return events
+
+
+async def test_restart_game_returns_the_whole_room_to_the_lobby(room_with_two_players):
+    """#L223: "`restart_game` returns the whole room to the lobby with the same players", which is the
+    docx's *"místnost i hráči budou přesunuti zpět do Lobby"*. Same seats, same settings, scores zero.
+    """
+    room = room_with_two_players
+    await to_game_over(room, prices=(1700, 2400))
+    assert room.game_no == 1, "one game has been played"
+    assert sum(p.score for p in room.players.values()) > 0
+
+    events = await room.handle(RestartGame(player_id="p1"))
+
+    assert room.phase is Phase.LOBBY
+    assert list(room.players) == ["p1", "p2"], "the same seats, not a new room"
+    assert room.players["p1"].is_host, "the host is still the host — they are the one who asked"
+    assert (room.city, room.rounds_total) == ("Brno", 2), "settings kept, per #L221"
+    assert [p.score for p in room.players.values()] == [0, 0], "the scores are the game's, not the room's"
+    assert (room.round_no, room.draw, room.deadline_ms) == (0, [], None)
+    assert isinstance(events[-1], LobbyUpdated), "one lobby_updated, not a new frame (#L221 has no new frame)"
+    assert [p.score for p in events[-1].players] == [0, 0], "the frame says what the room now is"
+
+
+async def test_restart_game_needs_the_end_of_a_game_and_the_host(room_with_two_players):
+    """The transition is state-conditional, like `start_game` (#L76's "double `start_game`" bullet seen
+    from the other end), and it is a host's right — #L286's list of Host's rights ends with restart."""
+    room = room_with_two_players
+
+    assert (await room.handle(RestartGame(player_id="p1")))[0].code == "INVALID_STATE"
+
+    await to_game_over(room)
+
+    assert (await room.handle(RestartGame(player_id="p2")))[0].code == "NOT_HOST"
+    assert room.phase is Phase.GAME_OVER, "a refusal must not have moved the room"
+
+    await room.handle(RestartGame(player_id="p1"))
+    assert (await room.handle(RestartGame(player_id="p1")))[0].code == "INVALID_STATE", \
+        "a room already back in the lobby does not restart twice"
+
+
+async def test_a_guess_held_over_from_the_last_game_does_not_score_in_the_new_one(
+        room_with_two_players):
+    """The reason `_restart_game` rewinds `round_no` and does NOT rewind `round_token`.
+
+    Both games' first round are "round 1", so a rewound token would make game 1's frame valid currency
+    in game 2: a client still holding it would score a guess it never made in this game, and the guard
+    that exists to stop exactly that (#L171) would wave it through. Monotonic for the life of the room
+    is what the field is FOR, and this is the only transition that tempts anyone to undo it.
+    """
+    room = room_with_two_players
+    await to_game_over(room)
+    old_token = room.round_token
+
+    await room.handle(RestartGame(player_id="p1"))
+    await room.handle(StartGame(player_id="p1", listings=[drawn_listing(1700, "Brno")]))
+
+    assert room.round_no == 1, "the round number starts over — it counts the game being played"
+    assert room.round_token > old_token, "the token does not — it counts the room"
+
+    events = await room.handle(SubmitGuess(player_id="p1", round=old_token, price=1800))
+
+    assert events[0].code == "STALE_ROUND"
+    assert room.players["p1"].score == 0 and room.guesses == {}, "state untouched, as F1's bullet says"
+
+
+async def test_game_no_counts_the_games_this_room_plays(room_with_two_players):
+    """Half of `game_result`'s key, and the reason it lives on the room instead of being read back with
+    `MAX(game_no) + 1`: derived at write time, a retry of a written game lands on the NEXT number and
+    inserts the same scores a second time. The room knows which game it is on.
+    """
+    room = room_with_two_players
+    assert room.game_no == 0, "a room in the lobby has played nothing"
+
+    await to_game_over(room)
+    assert room.game_no == 1
+
+    await room.handle(RestartGame(player_id="p1"))
+    assert room.game_no == 1, "a restart does not retire a game number, it only returns to the lobby"
+
+    await room.handle(StartGame(player_id="p1", listings=[drawn_listing(1700, "Brno")]))
+    assert room.game_no == 2, "and the next game cannot share game 1's key"
+
+
+# --- the crown: who loses it, and who only stops being able to use it -------------------
+
+async def test_a_host_who_leaves_leaves_the_room_hostless(room_with_two_players):
+    """#L223's fourth bullet starts here, and #L286 says what hostless means: *"host commands answer
+    NOT_HOST, the timer advances the room anyway"*. `leave_room` is a decision to stop being in the
+    room, so the crown goes with the player — and nobody inherits it, because host transfer is cut.
+    """
+    room = room_with_two_players
+    await room.handle(StartGame(player_id="p1", listings=[drawn_listing(1700, "Brno")]))
+
+    events = await room.handle(PeerLeft(player_id="p1", deliberate=True))
+
+    assert isinstance(events[0], PlayerLeft)
+    assert room.players["p1"].is_host is False
+    assert room.players["p2"].is_host is False, "the crown is left behind, not passed on"
+    assert list(room.players) == ["p1", "p2"], "the seat stays: F4 keeps ghosts in the roster (#L73)"
+
+    # Asked in a phase that ALLOWS the command: `handle()` checks the phase before the person, so asked
+    # mid-round this would answer INVALID_STATE and prove nothing about the crown (Q-003 is about that
+    # order). REVEALING is the one phase `next_round` is legal in (#L106), so that is where NOT_HOST is
+    # reachable at all.
+    await room.handle(SubmitGuess(player_id="p2", round=room.round_token, price=1700))
+    assert room.phase is Phase.REVEALING
+    assert (await room.handle(NextRound(player_id="p2")))[0].code == "NOT_HOST"
+
+
+async def test_a_vanished_host_keeps_the_crown(room_with_two_players):
+    """The difference between a tab closing and a player pressing leave, which is `PeerLeft.deliberate`.
+
+    The endpoint's `finally` sends `PeerLeft` with the default `False`, and F4 gives that player
+    `ROOM_GRACE_SECONDS` to `resume` into the same seat — so a train going through a tunnel must not
+    hand the room's rights to a stranger, and the room must not be hostless while they are on the
+    platform. The seat is marked disconnected; the crown stays where it was, and stays there through
+    the return.
+    """
+    room = room_with_two_players
+    await room.handle(StartGame(player_id="p1", listings=[drawn_listing(1700, "Brno")]))
+
+    await room.handle(PeerLeft(player_id="p1"))                 # deliberate defaults to False
+
+    assert room.players["p1"].connected is False
+    assert room.players["p1"].is_host is True, "a crash is not a resignation"
+
+    await room.handle(PeerReconnected(player_id="p1"))
+    assert room.players["p1"].is_host is True, "and the rejoin lands in the seat they left"
+
+
+async def test_a_hostless_room_plays_on_to_its_end(room_with_two_players):
+    """#L223 in full: *"host leaves mid-game and the game plays on hostless until the timer or
+    `close_room` ends it"*. No new mechanism buys this — `_waiting()` counts connected players only and
+    `REVEALING` closes itself (#L90) — which is precisely why host transfer could be cut (#L286) and
+    why this test is about proving the claim rather than making it true.
+    """
+    room = room_with_two_players
+    await room.handle(SetSettings(player_id="p1", city="Brno", rounds=1))
+    await room.handle(StartGame(player_id="p1", listings=[drawn_listing(1700, "Brno")]))
+
+    await room.handle(PeerLeft(player_id="p1", deliberate=True))
+    assert room.phase is Phase.ROUND_OPEN, "the round did not notice, and must not"
+
+    events = await room.handle(SubmitGuess(player_id="p2", round=room.round_token, price=1700))
+    assert isinstance(events[-1], RoundEnded), "one connected guess is everyone connected"
+
+    room.clock.advance(8)                                        # REVEAL_SECONDS
+    events = await room.handle(DeadlineReached(token=room.round_token))
+
+    assert isinstance(events[-1], GameFinished) and room.phase is Phase.GAME_OVER
+    ghost = next(s for s in events[-1].standings if s["player_id"] == "p1")
+    assert ghost["score"] == 0, "the departed is still in the results, with the 0 they earned"
+    assert (await room.handle(RestartGame(player_id="p2")))[0].code == "NOT_HOST", \
+        "and nobody may restart it — that room ends here, on the timer or on `close_room`"
 
 
