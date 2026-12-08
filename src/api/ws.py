@@ -49,13 +49,13 @@ from src.game.protocol import (
     EvtGameStarted, GameStartedPayload, EvtRoundStarted, RoundStartedPayload,
     CmdSubmitGuess, EvtGuessAck, GuessAckPayload, EvtGuessCount, GuessCountPayload,
     EvtRoundEnded, RoundEndedPayload, CmdNextRound, EvtGameFinished, GameFinishedPayload,
-    CmdResume, EvtPlayerReconnected, CmdTokenRefresh
+    CmdResume, EvtPlayerReconnected, CmdTokenRefresh, CmdRestartGame
 )
 from src.game.selection import NotEnoughListings, select_game_listings
 from src.game.state import (GameFinished, GameStarted, GuessAck, GuessCount, NextRound, Phase,
                             Player, Room, RoundEnded, RoundStarted, SetSettings, LobbyUpdated,
                             Error, PeerLeft, PeerReconnected, PlayerLeft, PlayerReconnected,
-                            StartGame, SubmitGuess, TokenRefresh)
+                            RestartGame, StartGame, SubmitGuess, TokenRefresh)
 from src.models.listing_public import ListingPublic
 from src.repositories import game_result_repository
 
@@ -634,6 +634,18 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     # so the room cannot change phase under the read that picks the frame.
                     for frame in _rehydrate(ws.app, room):
                         q.put_nowait(frame)
+
+            # F5/5 (#L221, and the docx's *"Po ukončení hry má Host možnost spustit hru znovu"*). Nothing
+            # here but the handover: GAME_OVER-only and host-only are `Room.handle()`'s guards, and the
+            # frame the room answers with is the `lobby_updated` the transition already emits — which is
+            # what makes this the cheapest command in the file, and the reason it stayed unwired for three
+            # phases while its state half was fully tested.
+            case CmdRestartGame(data=d):
+                if room is None:
+                    q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
+                elif not _send_to_room(ws, room, RestartGame(player_id=me.player_id)):
+                    await _room_gone(ws, q)
+                    return
 
             # F5/3 (#L221): a guest who logs in mid-game keeps the seat they have, so the game
             # already half-played is saved and not only the remainder. The refusal is answered HERE

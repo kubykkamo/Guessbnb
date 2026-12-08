@@ -72,6 +72,17 @@ class NextRoundPayload(BaseModel):
     """next_round is {} - #L106."""
 
 
+class RestartGamePayload(BaseModel):
+    """restart_game is {} - and it is NOT in the roadmap's command table (#L98-109).
+
+    The behaviour is mandated twice over though: #L221 ("`restart_game` also lands here ... `Guessbnb.docx`
+    requires it") and the docx's *"Po ukončení hry má Host možnost spustit hru znovu"*. A transition with no
+    way to ask for it is not a feature, so the frame exists with the same empty payload as `next_round`,
+    which is its closest neighbour in every other respect. Noted here rather than slipped in, because the
+    wire table is the contract and this line is a line the table does not have.
+    """
+
+
 class LeaveRoomPayload(BaseModel):
     """leave_room is {} - #L107."""
 
@@ -219,6 +230,15 @@ class CmdTokenRefresh(BaseModel):
     data: TokenRefreshPayload
 
 
+class CmdRestartGame(BaseModel):
+    """`restart_game` is {} — host, `GAME_OVER` (#L221). F5/5 put this class in the union; the payload
+    it carries has been written since F5/2 and nothing could reach it, which is how a transition with no
+    door onto the wire stays invisible: every unit test of `_restart_game` was green."""
+    t: Literal["restart_game"] = "restart_game"
+    seq: int = Field(..., ge=0, description="Client counter")
+    data: RestartGamePayload = RestartGamePayload()
+
+
 class EvtRoomJoined(BaseModel):
     t: Literal["room_joined"] = "room_joined"
     seq: int = Field(..., ge=0, description="Room event number")
@@ -303,6 +323,7 @@ Command = Annotated[
     Union[
         CmdCreateRoom, CmdJoinRoom, CmdResume, CmdSetSettings, CmdStartGame,
         CmdSubmitGuess, CmdNextRound, CmdLeaveRoom, CmdCloseRoom, CmdTokenRefresh,
+        CmdRestartGame,
     ],
     Field(discriminator="t"),
 ]

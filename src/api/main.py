@@ -40,8 +40,14 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Guessbnb API", lifespan=lifespan)
 
-from src.api import ws
+from src.api import rest, ws
 app.include_router(ws.router)
+# Registered here, BEFORE the static mounts at the bottom, because Starlette matches in order and the "/"
+# mount answers anything that reaches it. One line that `main.py` is not on #L219's Change list for: the
+# card names `src/api/rest.py` as the file to add and never says how its router gets to the app, which is
+# the same shape of omission #L191 records for F2's `PeerLeft` — a phase card that lists the destination
+# and not the wire to it.
+app.include_router(rest.router)
 
 
 # F0 ------ endpoints ------

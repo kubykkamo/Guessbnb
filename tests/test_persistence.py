@@ -376,6 +376,22 @@ async def game_db(client):
     await conn.close()
 
 
+def play_to_the_end(wire: Wire, rounds: int = 3, price: int = 1234) -> dict:
+    """`start_game`, then guess EVERY round, and hand back the `game_finished` payload.
+
+    Guessing every round is not tidiness. In a solo room an unguessed round does not fail — it waits out
+    `ROUND_SECONDS` and closes on the timer, quietly, so a test that only guesses round 1 passes and costs
+    30 s per round it forgot (this file took 90 s until `--durations` said so; devlog 2026-12-08).
+    """
+    wire.send("start_game")
+    for _round in range(rounds):
+        opened = wire.until("round_started", "error")["data"]
+        assert "round" in opened, f"start_game was refused: {opened}"
+        wire.send("submit_guess", round=opened["round"], price=price)
+        wire.until("round_ended")
+    return wire.until("game_finished", within=200)["data"]
+
+
 async def _fast_reveals(monkeypatch, seconds: float = 0.05):
     """Eight seconds of reveal per round is a nice game and a slow suite. The reveals are not what is
     under test in this section; the write that happens when the last one closes is. One test below asks
@@ -524,3 +540,189 @@ async def test_a_score_that_is_not_an_int_is_refused(db):
 
     assert await rows_of(db, ada) == []
     assert await score_of(db, ada) == 0, "refused means nothing happened, not half of it happened"
+
+
+# --- step 5: "Play again", from the seat that is allowed to ask for it ----------------------
+#
+# `test_state.py` has pinned `_restart_game` since F5/2 and every one of those tests was green while no
+# client could trigger it, because the command was not in `protocol.py`'s union. That gap is the whole
+# argument for the wire tests below: a transition nobody can ask for is not a feature, and #L104 counts
+# three names this one went by precisely because nothing on the socket ever proved it existed.
+
+async def test_play_again_returns_the_room_to_its_own_lobby(client, game_db, monkeypatch):
+    """#L223's third clause over a socket: *"restart_game returns the whole room to the lobby with the
+    same players"* — and the docx's *"místnost i hráči budou přesunuti zpět do Lobby"*.
+
+    The client learns about it from `lobby_updated`, which is the frame the transition already emits. No
+    new frame, no new client state: the lobby renderer is the one that has worked since F2.
+    """
+    await _fast_reveals(monkeypatch)
+
+    with client.websocket_connect("/ws") as socket:
+        wire = Wire(socket)
+        wire.send("create_room", display_name="ada", token="dev:ada")
+        code = wire.until("room_joined")["data"]["room_state"]["code"]
+        pid = next(iter(client.app.state.rooms[code].players))
+        wire.send("set_settings", city="Prague", rounds=3)
+        finished = play_to_the_end(wire, rounds=3)
+        assert finished["standings"][0]["score"] > 0
+        assert client.app.state.rooms[code].phase is Phase.GAME_OVER
+
+        # `restart_game` is answered with `lobby_updated`. Waiting for only that frame would turn a
+        # command that silently does nothing into a HANG rather than a failure — `Wire` bounds by frame
+        # COUNT, not seconds, and a `TestClient` read has no timeout (its own docstring says so; conftest
+        # has the 22-minute story this inheritance comes from). The `set_settings` behind it is the
+        # guarantee that something answers: legal in LOBBY, refused by an error frame anywhere else, so
+        # `until` returns either way and a broken restart fails in milliseconds.
+        wire.send("restart_game")
+        wire.send("set_settings", city="Prague", rounds=3)
+        got = wire.until("lobby_updated", "error")
+        assert got["t"] == "lobby_updated",             f"restart_game did not hand the room back to its lobby: {got['data']}"
+        back = got["data"]
+
+        assert client.app.state.rooms[code].phase is Phase.LOBBY
+        assert [p["player_id"] for p in back["players"]] == [pid], "the same seat, not a new room"
+        assert back["players"][0]["score"] == 0, "the scores were the game's, not the room's"
+        assert back["settings"] == {"city": "Prague", "rounds": 3}, "settings kept (#L221)"
+        assert client.app.state.rooms[code].players[pid].user_id is not None, \
+            "and they are still logged in — the seat keeps its account across games"
+
+
+async def test_play_again_is_refused_before_the_game_ends(client, game_db, monkeypatch):
+    """Asked mid-round, `restart_game` answers `INVALID_STATE` on the wire.
+
+    This is worth a wire test even though `test_state.py` pins both guards, because what the socket proves
+    is different: the frame DECODES (a command absent from `protocol.py`'s union is answered `BAD_MESSAGE`,
+    which is the bug this step existed to fix) and it reaches `handle()`, whose phase guard then refuses.
+    The `NOT_HOST` half is deliberately NOT repeated here — it needs a second live seat, and `client` gives
+    a test one socket. `test_restart_game_needs_the_end_of_a_game_and_the_host` covers it a level lower,
+    where one dict of players is enough.
+    """
+    await _fast_reveals(monkeypatch)
+
+    with client.websocket_connect("/ws") as socket:
+        wire = Wire(socket)
+        wire.send("create_room", display_name="ada")
+        wire.until("room_joined")
+        wire.send("set_settings", city="Prague", rounds=3)
+        wire.send("start_game")
+        wire.until("round_started")
+
+        wire.send("restart_game")
+        refused = wire.until("error")["data"]
+
+        assert refused["code"] == "INVALID_STATE", \
+            f"not BAD_MESSAGE (no such command on the wire) and not NOT_YET (never wired): {refused}"
+
+
+async def test_two_games_in_one_room_are_two_rows_and_one_sum(client, game_db, monkeypatch):
+    """`game_no` earning its keep. Game two must not land on game one's key — and the reason it cannot is
+    that the ROOM counts its games rather than the database guessing at write time, because a write retried
+    against `MAX(game_no) + 1` would be a second copy of the same scores.
+
+    Both games are written, both are counted, and `global_score` is their exact sum: #L223's first clause
+    checked across a restart rather than within one game.
+    """
+    await _fast_reveals(monkeypatch)
+
+    with client.websocket_connect("/ws") as socket:
+        wire = Wire(socket)
+        wire.send("create_room", display_name="ada", token="dev:ada")
+        code = wire.until("room_joined")["data"]["room_state"]["code"]
+        wire.send("set_settings", city="Prague", rounds=3)
+
+        first = play_to_the_end(wire)["standings"][0]["score"]
+        wire.send("restart_game")
+        wire.until("lobby_updated")
+        second = play_to_the_end(wire)["standings"][0]["score"]
+
+    assert client.app.state.rooms[code].game_no == 2
+
+    cursor = await game_db.execute("SELECT game_no, score FROM game_result ORDER BY game_no")
+    rows = [dict(r) for r in await cursor.fetchall()]
+    assert [r["game_no"] for r in rows] == [1, 2], "two games, two keys, one row each"
+    assert [r["score"] for r in rows] == [first, second]
+
+    cursor = await game_db.execute("SELECT global_score FROM users")
+    assert (await cursor.fetchone())["global_score"] == first + second
+
+
+# --- step 6: the global leaderboard, which is a sort and nothing more -----------------------
+
+async def test_the_leaderboard_lists_accounts_best_first(client, app_db):
+    """#L221's `GET /api/leaderboard`, and #L297's reading of *"přepočítá jejich umístění"*: the ordering
+    IS the ranking, so there is no rank column to keep correct and nothing to re-run when a newcomer
+    arrives. Two accounts, two scores, and an explicit `auth0_id` written for the third so the read has
+    someone to leave out.
+    """
+    ada = await account(app_db, "ada")
+    bozena = await account(app_db, "bozena")
+    await user_repository.add_global_score(app_db, ada, 140)
+    await user_repository.add_global_score(app_db, bozena, 260)
+    await app_db.commit()
+
+    board = client.get("/api/leaderboard").json()["leaderboard"]
+
+    assert [row["username"] for row in board] == ["bozena", "ada"], "best first, and nothing else"
+    assert [row["global_score"] for row in board] == [260, 140]
+
+
+async def test_the_leaderboard_shows_a_name_and_a_score_and_nothing_else(client, app_db):
+    """#L256 is this endpoint's whole risk register: it publishes names. What it must not publish is the
+    subject claim that keys the account, or the row's primary key — `auth0_id` is how an account is found
+    from a token, which makes it the least useful secret on the row and the most expensive one to print.
+
+    Asserted as a key SET rather than "auth0_id not in the first row", because a fourth field added later
+    should fail here and make somebody decide whether it belongs.
+    """
+    ada = await account(app_db, "ada")
+    await user_repository.add_global_score(app_db, ada, 100)
+    await app_db.commit()
+
+    board = client.get("/api/leaderboard").json()["leaderboard"]
+
+    assert {k for row in board for k in row} == {"username", "global_score"}
+    assert "auth0|ada" not in client.get("/api/leaderboard").text
+
+
+async def test_a_guest_never_appears_on_the_leaderboard(client, game_db, monkeypatch):
+    """#L223's last clause, seen from the endpoint this time: the guest who played and scored is simply
+    not there, because no row was ever written for them — not filtered out at read time.
+    """
+    await _fast_reveals(monkeypatch)
+
+    with client.websocket_connect("/ws") as socket:
+        wire = Wire(socket)
+        wire.send("create_room", display_name="somebody at a cafe")
+        wire.until("room_joined")
+        wire.send("set_settings", city="Prague", rounds=3)
+        assert play_to_the_end(wire)["persisted"] is True     # the write ran, and wrote nobody
+
+    assert client.get("/api/leaderboard").json()["leaderboard"] == []
+
+
+async def test_the_leaderboard_shows_the_account_that_just_finished(client, game_db, monkeypatch):
+    """The loop closed: play, write, read. The number on the board is the number the player was shown,
+    which is the one equality the whole phase exists to guarantee.
+    """
+    await _fast_reveals(monkeypatch)
+
+    with client.websocket_connect("/ws") as socket:
+        wire = Wire(socket)
+        wire.send("create_room", display_name="ada", token="dev:ada")
+        wire.until("room_joined")
+        wire.send("set_settings", city="Prague", rounds=3)
+        won = play_to_the_end(wire)["standings"][0]["score"]
+
+    assert client.get("/api/leaderboard").json()["leaderboard"] == [
+        {"username": "ada", "global_score": won}]
+
+
+async def test_the_leaderboards_limit_refuses_rather_than_lying(client, app_db):
+    """`limit` is bounded by `Query(ge=1, le=50)`, the wire models' own `ge=/le=` habit (#L248). Refusing
+    a `limit=0` is the point: silently answering with an empty list would look like an empty leaderboard,
+    which is a different claim and a true-looking wrong one.
+    """
+    assert client.get("/api/leaderboard", params={"limit": 0}).status_code == 422
+    assert client.get("/api/leaderboard", params={"limit": 500}).status_code == 422
+    assert client.get("/api/leaderboard", params={"limit": 1}).status_code == 200
