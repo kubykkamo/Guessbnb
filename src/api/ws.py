@@ -2,8 +2,17 @@
 
 The endpoint's whole judgement is: which socket did this frame arrive on, and which sockets
 does the answer belong to. No game logic here — legality is Room.handle()'s (#L24) — and no
-DB and no clock arithmetic either. What does live here: the socket, the two tasks, the
-routing, and the outbound snapshot. The routing is room-scoped since step 5 — the bus keys
+clock arithmetic either. What does live here: the socket, the two tasks, the
+routing, and the outbound snapshot.
+
+The rule "no DB here" that this docstring used to state died of neglect, not of decision — `start_game`
+has queried the draw through `app.state.conn` since F3 — so it is now written as what is true: three
+touches, each in the half of the file that owns it, and none of them inside `Room.handle()`. Resolving a
+token at seating and `token_refresh` (`api/auth.py`), and the draw at `start_game`
+(`game/selection.py`). A third is coming in F5/4 — the write of a finished game, from `publish`, which is
+where the frame that reports `persisted` is built. What stays absolute is the reason the sentence was ever
+written: the state machine never sees a connection.
+The routing is room-scoped since step 5 — the bus keys
 queues by (room_code, player_id), so one lobby's events reach exactly one lobby — and every
 fan-out here says which room it means.
 
@@ -27,6 +36,7 @@ import uuid
 
 from src.game.room import RoomActor, SystemClock
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from src.api.auth import resolve_user
 from src.game.bus import InProcessBus
 from src.config import CODE_ALPHABET, ROOM_CODE_LENGTH, MAX_PLAYERS
 from src.game.protocol import (
@@ -38,13 +48,13 @@ from src.game.protocol import (
     EvtGameStarted, GameStartedPayload, EvtRoundStarted, RoundStartedPayload,
     CmdSubmitGuess, EvtGuessAck, GuessAckPayload, EvtGuessCount, GuessCountPayload,
     EvtRoundEnded, RoundEndedPayload, CmdNextRound, EvtGameFinished, GameFinishedPayload,
-    CmdResume, EvtPlayerReconnected
+    CmdResume, EvtPlayerReconnected, CmdTokenRefresh
 )
 from src.game.selection import NotEnoughListings, select_game_listings
 from src.game.state import (GameFinished, GameStarted, GuessAck, GuessCount, NextRound, Phase,
                             Player, Room, RoundEnded, RoundStarted, SetSettings, LobbyUpdated,
                             Error, PeerLeft, PeerReconnected, PlayerLeft, PlayerReconnected,
-                            StartGame, SubmitGuess)
+                            StartGame, SubmitGuess, TokenRefresh)
 from src.models.listing_public import ListingPublic
 
 router = APIRouter()
@@ -74,17 +84,23 @@ def _new_code(rooms: dict) -> str | None:
     return None
 
 
-def _seat(room: Room, display_name: str, *, host: bool = False) -> Player:
+def _seat(room: Room, display_name: str, *, host: bool = False, user_id: int | None = None) -> Player:
     """Put a player in the roster and hand back the seat.
 
     Room has no create command and no join command (#L98-109 lists neither): seating is
     registry work, not a phase transition, so it happens here and not in handle(). The
     direct write into room.players is planned debt — from step 4 on, only the room's own
     task touches state (#L48).
+
+    `user_id` rides along for the same reason and gets the same exemption: it is known at
+    the moment of seating (the token was resolved by the endpoint, which is the only thing
+    holding a DB connection here), and a seat that had to be upgraded one turn after it was
+    created would briefly be a guest who is not one — long enough for `record_game` to skip
+    them if the game ended inside that beat. Arriving mid-game is the other case and that
+    one DOES go through the queue, as `TokenRefresh`.
     """
-    
-    
-    player = Player(player_id=str(uuid.uuid4()), display_name=display_name, is_host=host)
+    player = Player(player_id=str(uuid.uuid4()), display_name=display_name, is_host=host,
+                    user_id=user_id)
     room.players[player.player_id] = player
     return player
 
@@ -140,9 +156,11 @@ def _find_seat(app, player_id: str) -> tuple[Room, Player] | None:
     two rooms at once, so the scan is exact, needs no state and cannot drift.
 
     This is also the whole of F4's seat authentication, and it deserves to be said out loud rather
-    than left as an absence: a player_id is a bearer credential nobody proved possession of, and
-    DEV_AUTH is F6 (#L168), so there is nothing yet to check `ResumePayload.token` against. Anyone
-    who guessed a live uuid4 could sit in that seat and watch. Q-013.
+    than left as an absence: a player_id is a bearer credential nobody proved possession of. F5/3
+    changed one half of that sentence and not the other — `DEV_AUTH` exists now, so a token CAN name an
+    account — but `resume` does not compare the one it is offered against the seat it is handed, because
+    #L221 mandates the upgrade for `token_refresh` and nothing asks for it here. Anyone who guessed a
+    live uuid4 could still sit in that seat and watch. Q-013 stays open, and F6 is where it closes.
     """
     for room in app.state.rooms.values():
         if (player := room.players.get(player_id)) is not None:
@@ -172,8 +190,10 @@ def _next_seq(app, code: str) -> int:
 def _joined(app, room: Room, me: Player) -> EvtRoomJoined:
     """room_joined — the one reply both create_room and join_room send (#L113).
 
-    Shared so the snapshot and the seq stamp are written once. token is not looked at:
-    DEV_AUTH is F6, and an absent token is simply what a guest is.
+    Shared so the snapshot and the seq stamp are written once. No token is looked at HERE — seating
+    resolved it two lines earlier and the answer went into the seat, not into this frame: an account is
+    not something a client is told about anybody but itself, and #L113-125 gives `room_joined` a `you`
+    and a roster, neither of which carries one.
     """
     return EvtRoomJoined(
         seq=_next_seq(app, room.room_code),
@@ -407,7 +427,13 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     room = Room(room_code=code, clock=SystemClock())
                     ws.app.state.rooms[code] = room
 
-                    me = _seat(room, d.display_name, host=True)
+                    # F5/3: a token at the door makes the seat an ACCOUNT, not a guest with a name.
+                    # The DB call is the endpoint's, like `start_game`'s draw — `Room.handle()` never
+                    # touches a connection (#L24), so identity is resolved here and only the resulting
+                    # integer is handed inward.
+                    account = await resolve_user(ws.app.state.conn, d.token)
+                    me = _seat(room, d.display_name, host=True,
+                               user_id=account.id if account else None)
 
                     ws.app.state.bus.register(code, me.player_id, q)
 
@@ -453,7 +479,8 @@ async def read(ws: WebSocket, connection: dict) -> None:
 
                 else:
                     room = target
-                    me = _seat(room, d.display_name)
+                    account = await resolve_user(ws.app.state.conn, d.token)
+                    me = _seat(room, d.display_name, user_id=account.id if account else None)
                     ws.app.state.bus.register(room.room_code, me.player_id, q)
                     connection["player_id"] = me.player_id
                     connection["room_code"] = room.room_code
@@ -605,10 +632,33 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     for frame in _rehydrate(ws.app, room):
                         q.put_nowait(frame)
 
+            # F5/3 (#L221): a guest who logs in mid-game keeps the seat they have, so the game
+            # already half-played is saved and not only the remainder. The refusal is answered HERE
+            # because this endpoint is the only thing holding a DB connection — same shape as
+            # `start_game`'s NOT_ENOUGH_LISTINGS — while the upgrade itself goes THROUGH THE QUEUE.
+            # `me.user_id = user.id` written here would be the third time this file has been caught
+            # doing exactly that (#L191 for `PeerLeft`, F4 for `PeerReconnected`), and "it is only one
+            # field" is how #L48 dies.
+            #
+            # Silence on success is deliberate: #L111-125 has no frame for an account, the roster does
+            # not carry one, and inventing `seat_upgraded` so a client can be told something it cannot
+            # render is the invention this project has kept refusing.
+            case CmdTokenRefresh(data=d):
+                if room is None:
+                    q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
+                elif (account := await resolve_user(ws.app.state.conn, d.token)) is None:
+                    # Loud, unlike joining without a token: somebody asked to be logged in, so
+                    # "nothing is behind that token" is the news, not a state to settle for.
+                    q.put_nowait(_refuse("INVALID_TOKEN", "no account this build can honour"))
+                elif not _send_to_room(ws, room, TokenRefresh(player_id=me.player_id,
+                                                              user_id=account.id)):
+                    await _room_gone(ws, q)
+                    return
+
             # Everything left on the wire belongs to a later phase, and is told so rather than
-            # going quietly: token_refresh is F5's seat upgrade. `resume` left this list in F4. The
-            # game's own four commands are all wired as of F3 step 6 — if one of them ever lands
-            # here again, the game silently stopped working, so this is worth a look.
+            # going quietly. `resume` left this list in F4 and `token_refresh` in F5/3. The game's own
+            # four commands are all wired as of F3 step 6 — if one of them ever lands here again, the
+            # game silently stopped working, so this is worth a look.
             case _ as later:
                 q.put_nowait(_refuse(
                     "NOT_YET", f"{type(later).__name__} is wired in a later step"))

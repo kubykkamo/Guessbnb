@@ -42,12 +42,12 @@ class Player:
     is_host: bool = False
     connected: bool = True
     score: int = 0
-    # The account behind the seat, or None for a guest. Nothing sets it yet: a socket only learns an
-    # account from a token, and DEV_AUTH is F6 (#L168), so every player today is a guest and F5's
-    # write therefore persists nobody — which is exactly #L223's "a host without auth0_id doesn't get
-    # persisted to the DB", arrived at by having no auth0_id at all rather than by a guard. F6 fills
-    # this in at seating (and `token_refresh` upgrades it mid-game); `game_result` writes a row for
-    # every seat where it is set, so the mechanism is complete and tested before the account exists.
+    # The account behind the seat, or None for a guest. Two writers and nothing else: `_seat()` fills it
+    # in when a token arrived at the door, and `TokenRefresh` upgrades a guest who logs in mid-game
+    # (#L221) — which is F5/3's whole purpose, since a game already half-played is saved only if the
+    # seat knows whose it is by the time the game ends. A seat holding None is a guest, and
+    # `game_result` writes no row for it: #L223's "a host without auth0_id doesn't get persisted to the
+    # DB" is enforced by the row never being written, not by a guard standing somewhere else.
     user_id: int | None = None
 # --- COMMANDS (in-process; wire models arrive in F2/protocol.py) ---
 
@@ -77,6 +77,23 @@ class RestartGame:
     """#L221's transition and the docx's "Po ukončení hry má Host možnost spustit hru znovu". F1 never
     built it; the command exists on the wire from F5 so the host has a way to ask."""
     player_id: str
+
+@dataclass(frozen=True)
+class TokenRefresh:
+    """#L221's seat upgrade, and the reason `Player.user_id` is writable at all.
+
+    A guest who logs in mid-game keeps the seat they have and starts counting as their account, so the
+    game already half-played is saved rather than only the remainder. It is a command rather than
+    `me.user_id = user.id` written from `ws.py` for the third time in this project — #L48 gives the room's
+    task sole custody of the state, F2 step 5 paid the debt for `PeerLeft` (#L191), F4 for
+    `PeerReconnected`, and an endpoint that writes one field "because it is only one field" is how that
+    rule dies.
+
+    No event comes back: #L111-125 has no frame for it and the roster does not carry accounts, so the
+    upgrade is invisible to the room by design. The caller who needs proof is a test reading the seat.
+    """
+    player_id: str
+    user_id: int
 
 @dataclass(frozen=True)
 class DeadlineReached:           # minted by the actor loop, never by a client
@@ -252,8 +269,14 @@ class Room:
                 # off the queue. Without it a client that renders `connected` draws the player into
                 # their own lobby as a ghost.
                 return [PlayerReconnected(p.player_id, p.display_name),
-                        LobbyUpdated(self._roster(),
-                                     {"city": self.city, "rounds": self.rounds_total})]
+                        LobbyUpdated(self._roster(), {"city": self.city, "rounds": self.rounds_total})]
+
+            case TokenRefresh(player_id=pid, user_id=user_id):
+                if pid not in self.players:
+                    return []      # the seat went away between the endpoint's lookup and this coming
+                                   # off the queue — `PeerLeft`'s reason, and it cuts both ways again
+                self.players[pid].user_id = user_id
+                return []          # silent by design; the docstring on the command says why
             case _:
                 return [Error("UNKNOWN_COMMAND", type(cmd).__name__)]
 
