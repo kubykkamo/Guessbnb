@@ -142,10 +142,12 @@
       <h2>Final results</h2>
       <ol id="standingsRows" class="standings"></ol>
       <p id="persisted" class="muted"></p>
-      <div class="stub">
-        <em>Play again</em> needs F5 and the global leaderboard needs a server half that does not
-        exist yet, so neither is rendered as a button that does nothing.
+      <div class="row">
+        <button id="playAgain" class="btn primary">Play again</button>
+        <span id="playAgainState" class="muted" role="status"></span>
       </div>
+      <h3>Global leaderboard</h3>
+      <ol id="leaderboardRows" class="standings"><li class="muted">loading…</li></ol>
     </div>
   </section>
 

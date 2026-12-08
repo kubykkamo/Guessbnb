@@ -6,11 +6,12 @@
 // thing to be wrong — the same reason the seat list is replaced by lobby_updated rather than
 // appended to optimistically.
 
-import { RoomSocket, forgetYou, readYou, rememberYou } from "./ws.js";
+import { RoomSocket, forgetYou, globalLeaderboard, readYou, rememberYou } from "./ws.js";
 import { $, banner, countdown, logFrame, panel } from "./ui.js";
 import { initLobby } from "./lobby.js";
 import * as guess from "./guess.js";
-import { guessCount, renderResults, renderReveal, renderRound, showMap } from "./screens.js";
+import { guessCount, leaderboardUnavailable, renderLeaderboard, renderResults, renderReveal,
+         renderRound, showMap } from "./screens.js";
 
 const params = new URLSearchParams(location.search);
 const displayName = (params.get("name") ?? "player").slice(0, 24);
@@ -98,6 +99,14 @@ socket
   .on("lobby_updated", (data) => {
     lobby.seats(data.players);
     lobby.settings(data.settings);
+    // Back to the lobby only from the results screen, which is what `restart_game` answers with. Any
+    // other lobby_updated (a rejoin mid-round broadcasts one) must not yank a player out of a round.
+    if (document.body.dataset.section === "results") {
+      $("playAgain").disabled = false;
+      $("playAgainState").textContent = "back in the lobby";
+      lobby.reopen();
+      panel("lobby");
+    }
   })
 
   .on("game_started", (data) => {
@@ -133,6 +142,9 @@ socket
     renderResults(data);
     panel("results");
     $("roundNo").textContent = "game over";
+    // Async on purpose: these standings arrived on the socket and are already painted, so a slow or
+    // dead /api/leaderboard must not hold the results screen behind it.
+    globalLeaderboard().then(renderLeaderboard).catch((error) => leaderboardUnavailable(error.message));
   })
 
   .on("error", (data) => {
@@ -156,6 +168,7 @@ socket
     // The socket is still open — every refusal in protocol.py is an event, not a close — so the seat
     // is intact and the only thing to undo is the optimistic button.
     if (document.body.dataset.section === "lobby") lobby.reopen();
+    if (document.body.dataset.section === "results") $("playAgain").disabled = false;
   });
 
 // A page opened without ?new= and without ?code= cannot know what to ask for; say so instead of
@@ -166,5 +179,20 @@ if (!joinCode && !params.has("new")) {
 } else {
   lobby = initLobby(socket);
   guess.initGuess(socket);
+
+  // F5's "Play again". Optimistic like Start game: the server owns the phase, and a refusal that
+  // arrives because the game is not over yet lands in the banner with the button back.
+  $("playAgain").onclick = () => {
+    $("playAgain").disabled = true;
+    $("playAgainState").textContent = "returning to the lobby…";
+    try {
+      socket.send("restart_game");
+    } catch (error) {
+      $("playAgain").disabled = false;
+      $("playAgainState").textContent = "";
+      banner(error.message);
+    }
+  };
+
   socket.open();
 }

@@ -88,6 +88,14 @@ export async function knownCities(fetchImpl = fetch) {
   return (await response.json()).cities ?? [];
 }
 
+// F5's second read. Fails soft by contract: a player who finished a game should still see their own
+// standings if the board is unreachable, so the caller renders the error into the list, not the page.
+export async function globalLeaderboard(fetchImpl = fetch) {
+  const response = await fetchImpl("/api/leaderboard");
+  if (!response.ok) throw new Error(`/api/leaderboard answered ${response.status}`);
+  return (await response.json()).leaderboard ?? [];
+}
+
 // The seat this browser was handed, kept for F4's `resume`. Written on every `room_joined` and read
 // when a socket opens, which is what turns a reload from "you are locked out of your own game"
 // (roadmap #L307) into a rejoin of the seat you already had.

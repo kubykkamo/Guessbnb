@@ -222,9 +222,24 @@ export function renderResults(data) {
     li.textContent = `${row.display_name} — ${row.score} pts`;
     return li;
   }));
-  // `persisted` is False until F6 writes the result (#L255). The payload says so, so the client says
-  // so: a scoreboard that looks saved when nothing was saved is a promise nobody made.
+  // #L255: a lost write is declared, not hidden. Guests see "not saved" because nothing is.
   $("persisted").textContent = data.persisted
-    ? "Saved."
-    : "Not saved — the server reports persisted=false; the write of the result is F6.";
+    ? "Saved to the global leaderboard."
+    : "Not saved — the server reported persisted=false, so these standings exist only on this screen.";
+}
+
+export function renderLeaderboard(rows) {
+  const list = rows.map((row) => {
+    const li = document.createElement("li");
+    li.textContent = `${row.username} — ${row.global_score} pts`;
+    return li;
+  });
+  $("leaderboardRows").replaceChildren(...(list.length
+    ? list : [Object.assign(document.createElement("li"), { className: "muted",
+               textContent: "No accounts yet — guests are never on the board." })]));
+}
+
+export function leaderboardUnavailable(message) {
+  $("leaderboardRows").replaceChildren(Object.assign(document.createElement("li"), {
+    className: "muted", textContent: `Leaderboard unavailable: ${message}` }));
 }
