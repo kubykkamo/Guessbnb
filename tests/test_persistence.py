@@ -20,10 +20,12 @@ index, its FK — is what these run against rather than a convenient subset of i
 
 import pytest
 
+from src.game import state
+from src.game.state import Phase
 from src.models import UserCreate
 from src.repositories import game_result_repository, user_repository
 from src.repositories.db import connect
-from tests.conftest import CountingConn
+from tests.conftest import CountingConn, seed_city
 from tests.test_game_flow import Wire                   # same reuse test_disconnect.py started
 
 
@@ -357,6 +359,155 @@ async def test_token_refresh_refuses_a_token_it_cannot_honour(client, app_db):
 
         assert refused["data"]["code"] == "INVALID_TOKEN"
         assert client.app.state.rooms[code].players[pid].user_id is None
+
+
+# --- step 4: the game ends and the score survives it ---------------------------------------
+#
+# The first tests here that reach `global_score` through a socket rather than through `record_game`
+# directly, which is the difference between testing the writer and testing the phase.
+
+@pytest.fixture
+async def game_db(client):
+    """`app_db` plus a city big enough to deal a game into. Same reason as `app_db`: these write rows."""
+    conn = await connect(":memory:")
+    await seed_city(conn, "Prague", 6)
+    client.app.state.conn = conn
+    yield conn
+    await conn.close()
+
+
+async def _fast_reveals(monkeypatch, seconds: float = 0.05):
+    """Eight seconds of reveal per round is a nice game and a slow suite. The reveals are not what is
+    under test in this section; the write that happens when the last one closes is. One test below asks
+    for a longer window on purpose and says why."""
+    monkeypatch.setattr(state, "REVEAL_SECONDS", seconds)
+
+
+async def test_a_finished_game_is_written_and_the_leaderboard_reads_it(client, game_db, monkeypatch):
+    """#L221's whole purpose in one run, and #L297's read beside it: the write happens, the bump lands,
+    and the ordering that IS the ranking puts that account at the top.
+
+    `persisted` is asserted True because the write ran. That the value is in the frame at all is the
+    reason the write sits in `publish` before the frame is handed to the bus rather than after it.
+    """
+    await _fast_reveals(monkeypatch)
+
+    with client.websocket_connect("/ws") as socket:
+        wire = Wire(socket)
+        wire.send("create_room", display_name="ada", token="dev:ada")
+        code = wire.until("room_joined")["data"]["room_state"]["code"]
+        wire.send("set_settings", city="Prague", rounds=3)
+        wire.send("start_game")
+        for _round in range(3):
+            opened = wire.until("round_started", "error")["data"]
+            assert "round" in opened, f"start_game was refused: {opened}"
+            wire.send("submit_guess", round=opened["round"], price=1234)
+            wire.until("round_ended")
+        finished = wire.until("game_finished", within=200)["data"]
+
+    assert finished["persisted"] is True
+    won = finished["standings"][0]["score"]
+    assert won > 0, "a game where nothing scored cannot prove the sum"
+
+    cursor = await game_db.execute(
+        "SELECT room_code, game_no, city, rounds, score FROM game_result")
+    rows = [dict(r) for r in await cursor.fetchall()]
+    assert len(rows) == 1
+    assert rows[0]["room_code"] == code and rows[0]["game_no"] == 1
+    assert (rows[0]["city"], rows[0]["rounds"]) == ("Prague", 3)
+    assert rows[0]["score"] == won, "the row says what the players were shown, not a second opinion"
+
+    board = await user_repository.list_users(game_db)
+    assert [u.username for u in board] == ["ada"] and board[0].global_score == won
+
+
+async def test_a_guest_upgraded_mid_game_is_credited_for_the_whole_game(client, game_db, monkeypatch):
+    """#L221, the sentence the seat upgrade exists for: *"their seat is upgraded so the whole game is
+    saved, not just the remainder"*.
+
+    The mechanism is boring on purpose — the account goes on the SEAT and the write happens at the end —
+    and that is precisely what makes it correct: nothing has to remember which rounds a player was a
+    guest for, because no per-round write exists to be late. Log in during round 1 and round 1's points
+    are still yours, because the only moment anything is written is `game_finished`.
+    """
+    await _fast_reveals(monkeypatch)
+
+    with client.websocket_connect("/ws") as socket:
+        wire = Wire(socket)
+        wire.send("create_room", display_name="ada")
+        code = wire.until("room_joined")["data"]["room_state"]["code"]
+        pid = next(iter(client.app.state.rooms[code].players))
+        wire.send("set_settings", city="Prague", rounds=3)
+        wire.send("start_game")
+
+        opened = wire.until("round_started", "error")["data"]
+        wire.send("submit_guess", round=opened["round"], price=1234)
+        ended = wire.until("round_ended")["data"]
+        first_round_points = next(r["points"] for r in ended["results"] if r["player_id"] == pid)
+        assert first_round_points > 0, "scored round 1 as a guest"
+
+        wire.send("token_refresh", token="dev:ada")        # AFTER the points were earned
+        for _rest in range(2):
+            # Every remaining round guessed, like round 1 was. A solo room closes a round when its one
+            # seat submits, so a round nobody guesses does not fail — it idles for ROUND_SECONDS and
+            # closes on the timer, which is the difference between a 0.2 s test and a 30 s one.
+            opened = wire.until("round_started")["data"]
+            wire.send("submit_guess", round=opened["round"], price=1234)
+            wire.until("round_ended")
+        finished = wire.until("game_finished", within=200)["data"]
+
+    total = finished["standings"][0]["score"]
+    assert total > first_round_points, "the rounds played after the login counted too"
+
+    cursor = await game_db.execute("SELECT score, game_no FROM game_result")
+    row = dict((await cursor.fetchone()))
+    assert row["score"] == total, "round 1 was not dropped at the login"
+    cursor = await game_db.execute("SELECT global_score FROM users")
+    assert (await cursor.fetchone())["global_score"] == total
+
+
+async def test_a_failed_write_is_declared_and_the_room_survives_it(client, game_db, monkeypatch):
+    """Risk #L255, the one F5 cannot fix: if the write fails, the points are on the players' screens and
+    not in the leaderboard, and the ONLY defence is that the frame says so.
+
+    So the test is not "the exception propagates" — it must not, because an exception here kills the
+    room's actor task and a dead actor is a room that hangs, not a room that lost paperwork. The test is
+    that the game still finishes and says `persisted: false` while doing it.
+    """
+    await _fast_reveals(monkeypatch, 0.3)
+
+    class Locked:
+        """A connection that raises the way aiosqlite does when the file is busy (`scraper.py` mid-game,
+        risk 7) — the real failure this path was written for, not a contrived one.
+        """
+        async def execute(self, *args, **kwargs):
+            raise OSError("database is locked")
+
+        def __getattr__(self, name):
+            raise AssertionError(f"the write path reached conn.{name}, not just conn.execute")
+
+    with client.websocket_connect("/ws") as socket:
+        wire = Wire(socket)
+        wire.send("create_room", display_name="ada", token="dev:ada")
+        code = wire.until("room_joined")["data"]["room_state"]["code"]
+        wire.send("set_settings", city="Prague", rounds=3)
+        wire.send("start_game")
+        for _round in range(3):
+            opened = wire.until("round_started", "error")["data"]
+            assert "round" in opened, f"start_game was refused: {opened}"
+            wire.send("submit_guess", round=opened["round"], price=1234)
+            wire.until("round_ended")
+
+        # The DB goes away AFTER the last guess and BEFORE the write. The reveal window is the gap that
+        # makes that order reachable from a test at all, which is why this one test asks for a reveal
+        # longer than the section's 0.05 s: the swap has to land inside it.
+        client.app.state.conn = Locked()
+        finished = wire.until("game_finished", within=200)["data"]
+
+        assert finished["persisted"] is False, "#L255: the loss has to be loud"
+        assert len(finished["standings"]) == 1, "and the game itself is unaffected"
+        assert client.app.state.rooms[code].phase is Phase.GAME_OVER, "the actor is still alive"
+    client.app.state.conn = game_db
 
 
 async def test_a_score_that_is_not_an_int_is_refused(db):

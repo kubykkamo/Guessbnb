@@ -32,6 +32,7 @@ Still absent, each owed to a step that is named rather than guessed at:
 
 import asyncio
 import secrets
+import traceback
 import uuid
 
 from src.game.room import RoomActor, SystemClock
@@ -56,6 +57,7 @@ from src.game.state import (GameFinished, GameStarted, GuessAck, GuessCount, Nex
                             Error, PeerLeft, PeerReconnected, PlayerLeft, PlayerReconnected,
                             StartGame, SubmitGuess, TokenRefresh)
 from src.models.listing_public import ListingPublic
+from src.repositories import game_result_repository
 
 router = APIRouter()
 
@@ -280,8 +282,9 @@ def _wire(app, room, event):            # state.py event -> wire model, the #L24
         case GameFinished(standings=st, persisted=persisted):
             # The frame that ends the game, and the reason step 3 cancels on this event rather than
             # arming anything: GAME_OVER has no deadline, so a handle still live here would fire into
-            # a finished room. `persisted` is False until F6's write exists — the payload says so
-            # rather than letting a client assume the standings were saved (#L255).
+            # a finished room. `persisted` arrives as the event's default (False) and is OVERWRITTEN by
+            # `publish` with what actually happened, one statement below — this mapping is not where the
+            # answer is known, and a reader here should not trust the value it constructs. #L255.
             return EvtGameFinished(seq=_next_seq(app, room.room_code),
                                    data=GameFinishedPayload(standings=st, persisted=persisted))
 
@@ -663,12 +666,58 @@ async def read(ws: WebSocket, connection: dict) -> None:
                 q.put_nowait(_refuse(
                     "NOT_YET", f"{type(later).__name__} is wired in a later step"))
 
+async def _persist_results(app, room: Room, standings: list[dict]) -> bool:
+    """Write a finished game, and answer whether it is in the database. #L221's `record_results`.
+
+    The standings are the ones already on the frame, with `user_id` added — the repository takes plain
+    rows so it can stay ignorant of `Room` (#L24), and reading the accounts out of the seats is this
+    file's job. Passing the frame's own list rather than calling `room._standings()` again is what makes
+    it impossible for the client to be shown one thing and the leaderboard to be written another.
+
+    True means the write ran, INCLUDING the case where there was nothing to write: a room full of guests
+    persists zero rows and has not failed at anything. That reading is the field's own (#L149: "False
+    when the write of the result failed"), and it is the direction risk #L255 chose — `persisted` is the
+    flag that declares a loss, so it must not cry wolf at a guest game or players stop trusting it.
+
+    Every exception is swallowed on purpose and turned into False. The alternative is one bad row taking
+    the room task down with it, and a dead actor is a room that hangs rather than a room that lost its
+    paperwork. The traceback still goes to stdout, because a silent False is a bug report nobody can read.
+    """
+    rows = []
+    for row in standings:
+        seat = room.players.get(row["player_id"])
+        rows.append({**row, "user_id": seat.user_id if seat else None})   # no seat, no account
+    try:
+        written = await game_result_repository.record_game(
+            app.state.conn, room_code=room.room_code, game_no=room.game_no, standings=rows,
+            city=room.city, rounds=room.rounds_total)
+    except Exception:
+        traceback.print_exc()
+        print(f"[ws] game {room.room_code}#{room.game_no} NOT persisted — see the traceback above")
+        return False
+    print(f"[ws] game {room.room_code}#{room.game_no} persisted: {written} account row(s)")
+    return True
+
+
 async def publish(app, room: Room, cmd, events) -> None:
 
     for evt in events:
         wire_evt = _wire(app, room, evt)
         if wire_evt is None:
             continue
+
+        if isinstance(wire_evt, EvtGameFinished):
+            # The write happens HERE, between mapping the event and handing the frame to the bus, and the
+            # order is the whole point: `game_finished` is the frame that reports whether the results were
+            # saved, so it cannot leave this function before the answer exists. The cost is one round trip
+            # of delay on the last frame of a game that is already over, in a loop whose next deadline was
+            # just cancelled (`_sync_timer` runs before `emit`, so there is no timer to overrun).
+            wire_evt = EvtGameFinished(
+                seq=wire_evt.seq,
+                data=GameFinishedPayload(standings=wire_evt.data.standings,
+                                         persisted=await _persist_results(
+                                             app, room, wire_evt.data.standings)))
+
         if isinstance(wire_evt, (EvtError, EvtGuessAck)):
             # Two frames have exactly one recipient, and they are private for different reasons.
             # A refusal: F2's acceptance turns on the peer seeing nothing. A receipt: guess_ack is

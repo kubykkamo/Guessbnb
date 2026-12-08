@@ -99,15 +99,21 @@ async def counted_app(client):
 # --- 1. the query budget ---------------------------------------------------------------
 
 async def test_a_whole_game_executes_the_draw_and_nothing_else(client, counted_app, monkeypatch):
-    """#L204 budgets **two** statements for a game, and a whole game today executes **one**: the
-    draw. The second was always meant to be the write of the result, and F6 has not written it —
-    `game_finished` still arrives with `persisted=False`, which is that absence made visible on the
-    wire rather than a bug to route around.
+    """#L204 budgets **two** statements for a game, and a whole game of GUESTS executes **one**: the
+    draw. The write of the result exists now (F5/4), and it costs nothing here because there is nobody to
+    write — `record_game` returns before its first statement when no seat has an account, which is exactly
+    what #L223's "a host without `auth0_id` doesn't get persisted" costs at the database.
 
-    So the number is 1, and it is 1 because somebody read what the statements were, not because the
-    assertion was edited until it went green. When F6 lands, this test failing at 2 is the news
-    that the write exists; if it ever fails at 3, something is querying per round, per guess, or per
-    reconnect, and the acceptance bullet about a game being two queries is dead.
+    So the number is still 1, and it is 1 because somebody read what the statements were. `persisted`
+    flipped to True in F5/4 and that is the news this docstring said to look for; it is not edited
+    backwards.
+
+    **What this number becomes the day a game has accounts in it:** `1 draw + 1 gate + 1 INSERT + one
+    bump per account` = 3 + k, so a full room of ten is 13 and #L204's "two for the whole game" reads as
+    broken unless it is understood as what it always was — a constraint on the DRAW, whose real enemy is
+    one query per round for the photos. If this fails at anything else, read the statements before
+    touching the number: a per-guess or per-reconnect query would satisfy 3 + k too, and would be exactly
+    the thing worth finding.
     """
     monkeypatch.setattr(state, "REVEAL_SECONDS", 0.05)   # the reveals, not the budget: 8 s x 3 of
     with client.websocket_connect("/ws") as ws:          # them would just slow the suite down
@@ -120,11 +126,14 @@ async def test_a_whole_game_executes_the_draw_and_nothing_else(client, counted_a
             wire.until("round_ended")
         finished = wire.until("game_finished", within=20)["data"]
 
-    assert finished["persisted"] is False, "something started writing results; update this test"
+    assert finished["persisted"] is True, (
+        "the write exists since F5/4. True for an all-guest game means the write RAN and had nothing to "
+        "write — the field's own meaning, 'False when the write failed' (#L149, #L255). If this is False "
+        "again, the write broke, and the room said so out loud rather than losing the points quietly.")
     assert counted_app.n == 1, (
-        f"a whole game cost {counted_app.n} statements. The budget (#L204) is two, and today the "
-        f"second one — F6's write of the result — does not exist. Read what the statements ARE "
-        f"before changing this number; a per-guess or per-reconnect query would satisfy it too.")
+        f"a whole guest game cost {counted_app.n} statements. It should be the draw alone: "
+        f"`record_game` issues zero of them when no seat has an account. Anything above 1 here is a query "
+        f"nobody named — read the statements before changing this number.")
 
 
 # --- 2. no listing twice in one game ---------------------------------------------------
