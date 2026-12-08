@@ -41,3 +41,37 @@ async def delete_user(conn: aiosqlite.Connection, user_id: int) -> bool:
     cursor = await conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
     await conn.commit()
     return cursor.rowcount > 0
+
+
+async def get_user_by_auth0_id(conn: aiosqlite.Connection, auth0_id: str) -> User | None:
+    """The read every identity path needs: the account behind an Auth0 subject claim.
+
+    `get_user` looks up by PRIMARY KEY, which nothing outside the database knows. F5's dev seam and
+    F6's real verification both answer the same question first — do I already have this person? —
+    and `users.auth0_id` is the column that holds the answer (`ERD.drawio`, "Unique").
+    """
+    cursor = await conn.execute("SELECT * FROM users WHERE auth0_id = ?", (auth0_id,))
+    row = await cursor.fetchone()
+    return User(**dict(row)) if row else None
+
+
+async def add_global_score(conn: aiosqlite.Connection, user_id: int, points: int) -> int:
+    """`UPDATE users SET global_score = global_score + ?` — #L221's sentence, word for word.
+
+    Not `update_user(user)`, which is the read-modify-write this exists to avoid: two rooms finishing
+    in the same second would each read the old total, each write old + their own game, and one game
+    would vanish. The addition happens in the database, so it cannot be interleaved with anybody else's.
+
+    **This function does not commit,** which is the one exception to this module's opening line and is
+    #L221's other sentence — `record_results` "writes multiple queries in a single commit". A bump that
+    committed on its own would let a game be half-written and already counted: rows in `game_result`
+    without the score they stand for. The caller owns the commit (`game_result_repository.record_game`),
+    and the gate in front of it is what makes re-running the whole thing safe.
+
+    Returns `rowcount` rather than the new total: 0 means the account stopped existing between the
+    insert and here, which `foreign_keys=ON` makes about as unlikely as it sounds, and is worth being
+    able to see rather than having to infer from a leaderboard that looks short.
+    """
+    cursor = await conn.execute(
+        "UPDATE users SET global_score = global_score + ? WHERE id = ?", (points, user_id))
+    return cursor.rowcount

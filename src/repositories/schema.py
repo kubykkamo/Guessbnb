@@ -61,4 +61,38 @@ CREATE TABLE IF NOT EXISTS photos (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_photos_listing_order ON photos (listing_id, display_order);
+
+-- F5. ONE table, not the two #L218 names — the amendment is dated on the roadmap card, argued in
+-- devlog 2026-12-08 and recorded as D-025; the short version is that docs/ERD.drawio has three entities (users, listings,
+-- photos) and neither game_result nor game_result_player is among them. What the assignment asks for is
+-- "uloží výsledky přihlášených uživatelů ... a přepočítá jejich umístění v globálním žebříčku", which is
+-- a row per scored player plus users.global_score, and nothing asks for a header row per game.
+--
+-- What the header row WAS buying is here instead, in the one place that needs it:
+-- UNIQUE (room_code, game_no, user_id). It is the idempotency key #L223 demands ("repeated write of the
+-- same game changes nothing"), and it is why the same account cannot appear twice in one game — which
+-- matters because two seats CAN hold one account (two tabs, one token) and `record_game` folds them
+-- before writing, so a row's score and the bump to users.global_score are the same number by
+-- construction rather than by luck.
+--
+-- city and rounds are repeated per row rather than normalised away: ten rows a game, and they are the
+-- only game-level facts anyone is likely to ask this table for.
+CREATE TABLE IF NOT EXISTS game_result (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_code    TEXT    NOT NULL,
+    game_no      INTEGER NOT NULL,
+    user_id      INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    display_name TEXT    NOT NULL,
+    score        INTEGER NOT NULL CHECK (score >= 0),
+    city         TEXT,
+    rounds       INTEGER,
+    created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_game_result
+    ON game_result (room_code, game_no, user_id);
+
+-- The per-player history read ("this account's last ten games"). `created_at DESC` matches how
+-- idx_users_score is spelled: descending because both are read from the top.
+CREATE INDEX IF NOT EXISTS idx_game_result_user ON game_result (user_id, created_at DESC);
 """
