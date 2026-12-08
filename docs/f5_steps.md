@@ -32,13 +32,15 @@ Recorded as `D-025`, annotated on the F5 card rather than quietly rewritten.
 ## Also decided before any code
 
 **The identity seam arrives in F5, the verification stays in F6** (decided 8 Dec, when F5 was started
-and found to be unprovable without it). #L221's *"a logged-in guest mid-game receives `token_refresh`
-and their seat is upgraded"* has a precondition nothing in the tree can satisfy: `DEV_AUTH` is F6
-(#L168), no token exists in any frame, so every seat is a guest and the write of the result would
-persist nobody — an empty leaderboard and a `persisted` that can never be true. So `src/api/auth.py`,
-F6's file, is created now with the seam it will grow: `resolve_user(conn, token)` maps a dev token to
-a `users` row and verifies nothing. F6 replaces the body with JWKS verification and touches no caller.
-`config.DEV_AUTH` is the toggle #L230 asks for, and turning it off turns the seam off with it.
+and found to be unprovable without it, `D-026`). #L221's *"a logged-in guest mid-game receives
+`token_refresh` and their seat is upgraded"* has a precondition nothing in the tree can satisfy: the
+token checking was F6's, no token existed in any frame, so every seat was a guest and the write of the
+result would persist nobody — an empty leaderboard and a `persisted` that can never be true. So
+`src/api/auth.py`, F6's file, is created now with the seam it will grow: `resolve_user(conn, token)`
+maps a dev token to a `users` row and verifies nothing. F6 grows the body to verify a JWT **we signed
+ourselves** — the provider was dropped on 8 Dec, see `D-027` and the roadmap's *Own login* — and is not
+expected to touch a caller. `config.DEV_AUTH` is the toggle #L230 asks for, and turning it off turns the
+seam off with it.
 
 `add_global_score` goes where #L221 puts it — `user_repository.py`, one row, the literal
 `UPDATE users SET global_score = global_score + ?` — and not into a batched `UPDATE … FROM` in the
@@ -103,8 +105,10 @@ roadmap asks an finished phase to leave behind: the card annotated with the one-
 
 ## What is deliberately not here
 
-- **Signature verification, JWKS, `kid` rotation** — F6, and now the only thing F6's `auth.py` has
-  left in it. `resolve_user` verifies nothing; that sentence is in its docstring, not just here.
+- **Any verification at all** — F6's, and after `D-027` it is a signature of our own making: HS256, one
+  secret, `algorithms` pinned, `exp` required, plus `POST /api/register` and `POST /api/login`. No JWKS,
+  no `kid` rotation, no `aud` argument — those were questions about somebody else's token.
+  `resolve_user` verifies nothing today; that sentence is in its docstring, not just here.
 - **A second table.** See the deviation above.
 - **`resume` upgrading identity.** #L221 mandates the upgrade for `token_refresh` only; a resume
   carrying a token is F6's to look at, once there is something to check.

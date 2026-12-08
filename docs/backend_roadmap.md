@@ -1,6 +1,6 @@
 # Guessbnb — Backend Roadmap
 
-The journey from the current state (data layer + ETL only) to a running event-driven WebSocket backend. The phases are sequential, and each ends with something runnable and demonstrable. **Scope revised 2026-11-29 against `Guessbnb.docx` — see the *Scope cuts* section at the end of this file. Removals are annotated where they stand instead of being deleted, and nothing was inserted above that section, because this file is cited by line number from `src/game/protocol.py`, `src/api/ws.py`, `docs/f2_steps.md` and the devlog.**
+The journey from the current state (data layer + ETL only) to a running event-driven WebSocket backend. The phases are sequential, and each ends with something runnable and demonstrable. **Scope revised 2026-11-29 against `Guessbnb.docx` — see the *Scope cuts* section at the end of this file. Removals are annotated where they stand instead of being deleted, and nothing was inserted above that section, because this file is cited by line number from `src/game/protocol.py`, `src/api/ws.py`, `docs/f2_steps.md` and the devlog.** **Revised again 2026-12-08 — the last section, *Own login*, replaces Auth0 with accounts of our own making. Same discipline: every line it supersedes is annotated where it stands, and nothing was inserted above the sections that predate it.**
 
 Context: requirements in `Guessbnb.docx`, architecture in `Component.drawio` and `Sequential.drawio` (both diagrams have the raw Mermaid source embedded in the `mermaidData` attribute), alongside `UseCase.drawio` for roles and `Informational.drawio` for screens.
 
@@ -28,7 +28,7 @@ The target architecture isn't a new design — `Component.drawio` maps it out: *
 | Scoring | `points = round(100 * exp(-2.3 * |guess-real| / real))` | See [Deviation from specs](#deviation-from-specs). |
 | Map | `latitude`/`longitude` rounded to 3 decimal places (~100 m), `neighbourhood` is sent. | Exact fix is a price hint that local players could exploit. |
 | Solo | Solo = a room where the host is the only player. No bots. | "Everyone submitted" simply narrows down to "you submitted", using the exact same state machine. |
-| Auth | `DEV_AUTH` stub first, verifying Auth0 signature later. | Otherwise, an Auth0 tenant blocks every phase. |
+| Auth | ~~`DEV_AUTH` stub first, verifying Auth0 signature later.~~ **Amended 2026-12-08 → *Own login*: `DEV_AUTH` stays as the dev/test toggle, and the signature it defers to is now our own HS256 one. No external provider.** | The original reason — "an Auth0 tenant blocks every phase" — is the reason this amendment deletes: from 8 Dec there is no tenant to wait on. The toggle still earns its keep by being the only way a test can be somebody. |
 | Tests | pytest from phase 1, priority is the game actor without a socket and without real clocks. | Race conditions can't be verified manually. |
 
 Constants go to `src/config.py`:
@@ -222,14 +222,14 @@ Two new tables (`game_result`, `game_result_player`) — new tables are safe acc
 
 *Acceptance:* `global_score` is an exact sum of round points (integer, no drift); repeated write of the same game changes nothing; `restart_game` returns the whole room to the lobby with the same players; host leaves mid-game and the game plays on hostless until the timer or `close_room` ends it *(host transfer cut — see F4)*; host's `close_room` closes the room and disconnects everyone; a host without `auth0_id` doesn't get persisted to the DB.
 
-### F6 — Auth0 + deployment
+### F6 — ~~Auth0~~ **our own login** + deployment — **provider replaced 2026-12-08, card rewritten in [Own login](#own-login--2026-12-08-our-own-accounts-not-auth0s)**
 
-**Add:** `src/api/auth.py`, `Dockerfile`, `.dockerignore`, `tests/test_auth.py`
-**Change:** `src/api/{main,deps,ws}.py`, `requirements.txt`, `README.md`
+**Add:** `src/api/auth.py`, `Dockerfile`, `.dockerignore`, `tests/test_auth.py` — *(2026-12-08: `auth.py` arrived three phases early, in F5/3, as the seam `resolve_user`; this phase replaces its body and nothing else. Nothing new is added by the switch to own accounts, and `PyJWT` was already here for a provider that is no longer being used.)*
+**Change:** `src/api/{main,deps,ws}.py`, `requirements.txt`, `README.md` — *(2026-12-08, two more, because a password has to live somewhere: `src/api/rest.py` for `POST /api/register` and `POST /api/login`, and `src/repositories/{schema,user_repository}.py` for the verifier column and the lookup that checks it.)*
 
-Auth0 signature verification using `PyJWT[crypto]`, `cachetools.TTLCache` for JWKS (10 min), `kid` rotation without restart, `alg: none` rejected. `DEV_AUTH` is toggleable and must reject `X-Dev-User` in prod. ~~Message rate limiting per connection, `Origin` allowlist~~ **CUT 2026-11-29 — hardening the assignment does not ask for; the identity boundary stays, because persistence and the leaderboard are keyed to it.** `SIGTERM` handler: broadcast `room_closed{server_shutdown}`, one attempt to flush pending results, cancel timers, close connection. `Dockerfile` on python:3.11-slim, non-root user, `--workers 1` directly in `CMD`.
+~~Auth0 signature verification using `PyJWT[crypto]`, `cachetools.TTLCache` for JWKS (10 min), `kid` rotation without restart, `alg: none` rejected.~~ **Replaced 2026-12-08 → [Own login](#own-login--2026-12-08-our-own-accounts-not-auth0s): we mint and verify the JWT ourselves (`jwt.encode/decode`, HS256, one secret from the environment, `alg` pinned on decode, `exp` required). There is no JWKS to cache and no `kid` to rotate, so `cachetools` leaves `requirements.txt` with the provider that needed it.** `DEV_AUTH` is toggleable and must reject `X-Dev-User` in prod *(this sentence survives the amendment untouched — a dev toggle that cannot be switched off in production is a login bypass, whoever signs the tokens)*. ~~Message rate limiting per connection, `Origin` allowlist~~ **CUT 2026-11-29 — hardening the assignment does not ask for; the identity boundary stays, because persistence and the leaderboard are keyed to it.** *(2026-12-08: the cut stands, but it now has a sharp edge it did not have before — a `POST /api/login` of our own is the one endpoint worth guessing at, and "not asked for" is a weaker answer once we hold the password verifiers. Said in [Own login](#own-login--2026-12-08-our-own-accounts-not-auth0s) rather than quietly dropped.)* `SIGTERM` handler: broadcast `room_closed{server_shutdown}`, one attempt to flush pending results, cancel timers, close connection. `Dockerfile` on python:3.11-slim, non-root user, `--workers 1` directly in `CMD`.
 
-*Acceptance:* real Auth0 token passes, expired token returns an error and `optional_identity` logs a warning; `docker stop` mid-round delivers `room_closed` to everyone and container exits with 0; `--workers 1` is visible in `docker inspect`; nothing from `data/` is in the image; `/healthz` is green within 2s of startup.
+*Acceptance:* ~~real Auth0 token passes, expired token returns an error and `optional_identity` logs a warning~~ **2026-12-08, the three that own login has to answer instead: register then login passes and the token opens a `create_room` as that account; a wrong password and a duplicate username are both refused without saying which half was wrong; a token past its `exp`, one signed with another secret and one carrying `alg: none` are all refused, and `DEV_AUTH=False` refuses a `dev:` token outright.** `docker stop` mid-round delivers `room_closed` to everyone and container exits with 0; `--workers 1` is visible in `docker inspect`; nothing from `data/` is in the image; **no secret from `.env` is in the image either**; `/healthz` is green within 2s of startup.
 
 ## What breaks existing conventions
 
@@ -251,9 +251,9 @@ Intentionally preserved: **English** docstrings and comments project-wide — de
 
 1. **`--workers 1` is a hard ceiling.** The day will come when this runs on a server and someone tries `--workers 4`. Let's document this in README and the `main.py` docstring.
 2. **Scoring contradicts the assignment.** `Guessbnb.docx` is the authoritative document and dictates `abs/real*100`. The reasoning for the deviation is detailed above.
-3. **Auth0: access token, or ID token?** The plan assumes an API identifier (`https://api.guessbnb.local`) and the SPA sends an `access_token` with an `aud` targeting it. If the SPA lacks a configured audience (default Auth0 SPA behavior), it sends an ID token with `aud = client_id` and every validation will fail. Decide before F6 — it's 10 minutes of work then, but a lost afternoon if found during testing. Only live if real verification is attempted; the `DEV_AUTH` path never looks at `aud`.
+3. ~~**Auth0: access token, or ID token?** The plan assumes an API identifier (`https://api.guessbnb.local`) and the SPA sends an `access_token` with an `aud` targeting it. If the SPA lacks a configured audience (default Auth0 SPA behavior), it sends an ID token with `aud = client_id` and every validation will fail. Decide before F6 — it's 10 minutes of work then, but a lost afternoon if found during testing. Only live if real verification is attempted; the `DEV_AUTH` path never looks at `aud`.~~ **RETIRED 2026-12-08 → [Own login](#own-login--2026-12-08-our-own-accounts-not-auth0s). Every clause of this risk is a question about somebody else's token: the audience, the two token kinds, the SPA that forgets to configure one. We sign the token ourselves, so the questions we actually owe are smaller and ours — how long an `exp`, and where the secret lives. The "lost afternoon" was the price of not controlling the issuer; that price is gone.**
 4. **No durable write retries.** If the write fails at the end of the game, points are lost (players see them, the leaderboard doesn't). The correct fix is an outbox table, which violates the "game only in RAM" rule. We prioritized the game over the leaderboard; at least `game_finished{persisted: false}` will declare it loudly.
-5. **Public leaderboard shows usernames.** `users.username` has no unique index or content moderation — today, two people can be named `You`. The name also comes from an Auth0 claim we don't control. The bare minimum is uniqueness + length constraint, but that's not a task for the backend itself. Guest names are never persisted.
+5. **Public leaderboard shows usernames.** `users.username` has no unique index or content moderation — today, two people can be named `You`. ~~The name also comes from an Auth0 claim we don't control.~~ The bare minimum is uniqueness + length constraint, but ~~that's not a task for the backend itself~~ **this stopped being true on 2026-12-08: with accounts of our own the username IS the credential, so a taken name has to be refused by `POST /api/register` and the unique index is a backend requirement, not a courtesy — see [Own login](#own-login--2026-12-08-our-own-accounts-not-auth0s). Content moderation still is not ours, and a leaderboard of names we do not read stays risk 5's honest half.** Guest names are never persisted.
 6. **Single shared `aiosqlite` connection serializes DB work for all rooms onto a single thread.** Harmless at 2 queries per game — specifically because of the upfront batch draw. Escape hatch if queries slow down: a second read-only connection just for draws. Do not implement it yet.
 7. **`scraper.py` is sync and shares `DB_PATH`** with the API. WAL handles it, but running the ETL during games can trigger `database is locked`. We assume the ETL is run offline — this maps to the Admin role in `UseCase.drawio`.
 8. **No lint, type checker, or CI.** Phases only add pytest. `ruff` + `mypy` is cheap, but would flag things in existing repositories (`Listing(**dict(row))` is fundamentally untypable), so omitting them is a conscious standalone decision, not part of a phase.
@@ -293,7 +293,7 @@ Two dates set this: **7 Dec** for working code, **14–17 Dec** for being able t
 | item | the docx sentence that forces it | how it stays cheap |
 |---|---|---|
 | Docker | *"Celá aplikace **musí být plně kontejnerizována** pomocí nástroje Docker"* | ~20 lines on `python:3.11-slim`, `--workers 1` in `CMD`, done last, time-boxed to two hours. It is the cheapest mandated item on the list |
-| Auth0 / JWT / no local passwords | three separate sentences, incl. *"autorizován **výhradně** pomocí JWT tokenů přes Auth0"* | the `DEV_AUTH` stub already satisfies the mandated shape — a JWT arrives, `auth0_id` maps the user, no password in SQLite. Cut the tenant (JWKS fetch, `kid` rotation), never the boundary: F5's persistence and the leaderboard are both keyed to identity |
+| Auth0 / JWT / no local passwords | three separate sentences, incl. *"autorizován **výhradně** pomocí JWT tokenů přes Auth0"* | the `DEV_AUTH` stub already satisfies the mandated shape — a JWT arrives, `auth0_id` maps the user, no password in SQLite. Cut the tenant (JWKS fetch, `kid` rotation), never the boundary: F5's persistence and the leaderboard are both keyed to identity. **⚠ This row is the one the 2026-12-08 revision overrides, and it is the strongest argument against it: the yardstick this very section chose (*"anything the docx names stays, even when it is Docker — it is the cheapest mandated item on the list"*) points at keeping the provider. What changed is not the argument but the decision, and the decision is the author's — see [Own login](#own-login--2026-12-08-our-own-accounts-not-auth0s), which keeps everything this row says about the boundary and gives up only the tenant.** |
 | Leaderboard + saving results | *"Každý hráč si může zobrazit globální žebříček"*, *"uloží výsledky … a přepočítá jejich umístění"* | one `GET` and one `SELECT … ORDER BY global_score`. *"přepočítá umístění"* is read as: the ordering is the ranking — no rank column, no re-ranking |
 | `restart_game` | *"Po ukončení hry má Host možnost spustit hru znovu (místnost i hráči budou přesunuti zpět do Lobby)"* | mandatory and, until today, unscheduled. Now F5's, as a real `Room` transition |
 | disconnect must not freeze the room | *"Systém detekuje nečekané odpojení hráče a zabrání zamrznutí hry pro ostatní"* | already true via `_waiting()`; F4's `PeerLeft` makes it official. This is the sentence both the host-transfer cut **and the reconnect cut** were measured against — it is the mandate they were mistaken for, and it is not cuttable |
@@ -318,3 +318,138 @@ Roughly two and a half days now: a day for soak, host transfer and the two F6 ha
 The test each of these cuts passed, and the one this section cannot give: a cut is clean when adding it back later is *additive* — the replay buffer needs one deque per room and one loop, and touches nothing that exists. That is why reconnect is here while `ListingPublic`, identity and `restart_game` are above: for those, cutting means rebuilding, and a graded demo of a game that leaks its prices or cannot be restarted does not get the benefit of the doubt.
 
 **On the annotations rather than deletions:** line numbers in this file are cited from `protocol.py`, `ws.py`, `f2_steps.md` and the devlog, so removing a line silently breaks every reference below it. When a phase is finished, leave its annotations; outcomes belong in `docs/devlog/`.
+
+---
+
+## Own login — 2026-12-08: our own accounts, not Auth0's
+
+Decided by the author on 8 Dec 2026, while F5 was mid-flight and `src/api/auth.py` was being written.
+It supersedes the provider named in the *Decisions* table (#L31), the F6 card (#L225–232), risk 3
+(#L254) and one row of the *Kept* table (#L296). Every one of those lines is annotated where it stands —
+this section is appended, nothing above it moved, and no line number in this file changed.
+
+**The Docker half of F6 is untouched, and so is everything else in it.** This section replaces one
+component: who signs the token, and where a person's credential lives.
+
+### The deviation, written where it can be read to the examiner
+
+`Guessbnb.docx` is the authoritative document — this file said so at #L278 and used it as the yardstick
+for every cut it made. It says, in the paragraph headed *Zabezpečení*:
+
+> Autentizace nesmí ukládat hesla uživatelů lokálně. Přístup k chráněným endpointům je autorizován
+> výhradně pomocí JWT tokenů přes Auth0.
+
+and in three more places:
+
+> Systém využívá pro bezpečnou registraci, autentizaci a správu identit externí službu Auth0.
+> Systém neukládá žádná uživatelská hesla do lokální databáze, mapování uživatelů probíhá na základě
+> unikátního Auth0 ID.
+> Registrovaný hráč (User): Uživatel autentizovaný přes službu Auth0.
+
+**Own accounts contradict *"výhradně pomocí JWT tokenů přes Auth0"* outright.** That is not arguable and
+this section will not pretend otherwise. It is the second deliberate deviation from the docx in this
+project, after the scoring formula ([Deviation from specs](#deviation-from-specs)), and it gets a
+`DECISIONS.md` entry (`D-027`) for the same reason the scoring one does: a deviation recorded only in
+passing reads as drift by the time anybody has to explain it.
+
+The other half of that sentence — *"nesmí ukládat hesla uživatelů lokálně"* — is arguable, and the
+reading taken here is the ordinary one: a salted, iterated PBKDF2 verifier is not a password, and
+"never store passwords" is the rule that makes **hashing** mandatory rather than the rule that forbids
+local accounts. Under the strict reading — no local credential of any kind — this deviates twice. Both
+readings are written down so nobody has to guess which one was assumed on 8 Dec. What is not arguable
+under either: no plaintext, ever. `hashlib.pbkdf2_hmac("sha256", …)`, a per-account random salt,
+`hmac.compare_digest` for the check, and no password in a log line, an error message or a test fixture.
+
+### What the docx demands about auth, and where each demand ends up
+
+| the docx's sentence | own login |
+|---|---|
+| protected endpoints authorised by JWT | **kept in full.** The token is still a JWT, still `HS256`, still carried exactly where the wire already carries one. Only the issuer changed, which is the cheapest form this deviation could take. |
+| *"Platnost přihlašovací relace je časově omezená; po jejím vypršení systém vyžaduje opětovné přihlášení"* | **kept.** `exp` is required and decode refuses a token without it. `token_refresh` (#L109) is already the mid-game re-login, and F5/3 built its seat upgrade — this phase is the first one that can hand it a token that expires. |
+| *"Uživatel se může ze systému odhlásit. Po odhlášení již nebude mít přístup k chráněným funkcím"* | **kept, at its word and no more:** a stateless token is logged out by the client discarding it. There is no server session to terminate and no revocation list, so the visible behaviour is satisfied while a reading where logout must kill a stolen token is not. Say it in the write-up instead of letting the word imply more. |
+| *"Guest … se může přihlásit k existujícímu účtu nebo registrovat nový"* | **kept, and served better than before:** this sentence mandates a login flow *and* a register flow. Own login implements both (`POST /api/login`, `POST /api/register`); Auth0 would have meant a hosted flow the vanilla client does not have and a tenant to configure for it. |
+| *"mapování uživatelů probíhá na základě unikátního Auth0 ID"* | **kept in shape.** Users are still mapped by a unique subject string in `users.auth0_id` — `UNIQUE`, and read by `get_user_by_auth0_id`. Ours is `local:<username>`; an Auth0 subject (`auth0|…`) would fit the same column unchanged. **The column is not renamed:** renaming is the delete-and-rebuild path in `schema.py`'s policy, paid for cosmetics. The name now describes a role — the subject claim — rather than a vendor. |
+| *"externí službu Auth0"*, *"výhradně … přes Auth0"* | **deviated**, as argued above. |
+
+### The schema, and the migration it costs
+
+`users` grows **one** column, not two:
+
+```sql
+password_hash TEXT   -- "pbkdf2_sha256$<iterations>$<salt_b64>$<hash_b64>"
+```
+
+One column, because algorithm, iteration count and salt are **one fact and have to travel together**: a
+row whose `salt` and `iterations` columns disagree with its hash is unreadable and fixable only by hand,
+and the self-describing string is what lets the cost parameter go up in two years without a second
+migration. The price is that a verifier is an opaque string rather than queryable parts, and nothing
+queries them.
+
+Per `schema.py`'s migration policy, a column on an existing table is the documented manual case: one
+`ALTER TABLE users ADD COLUMN password_hash TEXT`, nullable, so nothing is backfilled. Checked on 8 Dec:
+the live `users` table has **0 rows** — F5 is what first wrote to it and every seat was a guest until
+F5/3 — so it is a one-line `ALTER` with no data behind it, or a delete-and-rebuild if the scraper is
+being rerun anyway. Risk 5's new requirement goes in the same breath:
+
+```sql
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username ON users (username COLLATE NOCASE);
+```
+
+`NOCASE`, because `You` and `you` must not become two accounts and two leaderboard entries.
+
+### The F6 card, rewritten
+
+**Add:** `Dockerfile`, `.dockerignore`, `tests/test_auth.py` — plus `src/api/auth.py`, which arrived in
+F5/3 and whose **body** is what this phase replaces.
+**Change:** `src/api/{main,deps,ws,rest}.py`, `src/repositories/{schema,user_repository}.py`,
+`requirements.txt`, `README.md`.
+
+1. **`POST /api/register {username, password}`** — length and character checks, then
+   `pbkdf2_hmac("sha256", password, 16 random bytes, 240_000)`, then the insert. A taken name **is
+   reported as taken**, because a person choosing a name needs to pick another one; that is an
+   account-enumeration oracle, and it is the unavoidable price of the register flow the docx mandates.
+   Saying so beats pretending the endpoint gives nothing away.
+2. **`POST /api/login {username, password}`** — one refusal for "wrong name or password", never saying
+   which half, and a name that does not exist still runs a hash against a dummy verifier so the two
+   paths take about the same time.
+3. **`deps.py`** — `jwt.decode(token, secret, algorithms=["HS256"], require=["exp", "sub"])`. Pinning
+   `algorithms` is what makes `alg: none` impossible; there is no JWKS to cache, no `kid` to rotate and
+   no `aud` to disagree about, so `cachetools` leaves `requirements.txt` with the provider that needed
+   it and `PyJWT` stays without `[crypto]` — HS256 needs no cryptography backend.
+4. **`resolve_user(conn, token)` keeps its signature and its callers.** Its body grows, in this order:
+   `DEV_AUTH` + `dev:` → that account; else our own signature → `users.id` from `sub`; else None. The
+   three call sites from F5/3 — seating on `create_room`/`join_room`, `token_refresh`, and F6's own
+   `GET /api/leaderboard` — do not change, which is the entire argument for having built the seam early.
+5. **One secret, `GUESSBNB_SECRET`, read at lifespan.** A missing secret is a fatal startup error, not a
+   random one: a random per-boot secret invalidates every token on every restart, which will be reported
+   as "login is broken" and is a great way to lose an afternoon.
+6. `DEV_AUTH` must be `False` outside dev (#L230's sentence, surviving unchanged), and the Docker/SIGTERM
+   half of the card is exactly as written.
+
+*Demo:* register, login, and the token opens a game as that account; restart the container with the same
+secret and the token still works; restart with a different one and it does not.
+*Acceptance:* the three clauses written into #L232, plus the leaderboard showing that account and not the
+guest who played beside them.
+
+### What this costs, said before it is discovered
+
+- **`POST /api/login` is the first endpoint in this project worth attacking**, and per-connection rate
+  limiting is cut (#L287). PBKDF2 at 240 000 iterations is the mitigation that costs no code (~100 ms per
+  attempt on one core), and the single shared `aiosqlite` connection now means a login flood also queues
+  the game's two queries — risk 6 (#L257) gains teeth it never had. If one guard is ever added, this is
+  where it goes; it is not added now for the reason #L287 gave.
+- **`hmac.compare_digest`, not `==`.** A verifier never appears in a log line, an error, or a fixture.
+- **Logout is client-side**, and the write-up should say so rather than let the word carry revocation.
+- **The signing secret is ours to lose**, and rotating it kills every token in every browser at once.
+  Accepted: the alternative is a session table, which is a second store to keep in sync with a game that
+  is allowed to live only in RAM.
+- **Two new ways to be wrong in review:** a password in the DB in plaintext (never) and a secret
+  committed to make the demo easier (the `.dockerignore`/image acceptance line at #L232 is what catches
+  it).
+
+### What this revision does not change
+
+The scoring deviation, Docker, the R2 photos, the leaderboard, `restart_game`, the disconnect mandate,
+F0–F5 as built, and every cut in the table above except the single row marked ⚠. F5's persistence, seat
+upgrade and leaderboard are provider-blind — they ask *which `users` row*, never *who signed this* — so
+nothing built before this decision is thrown away by it.
