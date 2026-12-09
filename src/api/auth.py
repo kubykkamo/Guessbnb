@@ -1,62 +1,86 @@
-"""Identity: the seam F5 needs, without the verification F6 puts behind it.
+"""Our own accounts (D-027): PBKDF2 hashes, HS256 tokens we sign, and the one read the socket makes.
 
-#L221 asks that *"a logged-in guest mid-game receives `token_refresh` and their seat is upgraded so the
-whole game is saved"*. Nothing in the tree could satisfy that sentence before this file existed: F6 owns
-the token checking (#L31's `DEV_AUTH` row, #L230), so no frame carried an identity, every seat was a
-guest, and `record_game` persisted nobody — an F5 whose acceptance can never be observed is worse than
-an F5 that is not finished, because it looks done. (`D-026`.)
-
-So this file is the seam and not the feature. **`resolve_user` verifies nothing.** A dev token is a
-string of the form `dev:<name>` and whoever sends one is that account, which is exactly the `DEV_AUTH`
-stub #L31 decided on and exactly what `config.DEV_AUTH` switches off. F6 grows the body: verify a JWT
-**we signed ourselves** — HS256, one secret from the environment, `algorithms=["HS256"]` pinned so
-`alg: none` cannot arrive, `exp` required — and read the account from `sub`. The provider was dropped on
-8 Dec (`D-027`, roadmap *Own login*), which is why there is no JWKS to fetch and no `kid` to rotate
-here, and why this file is the one F6 edits rather than one it deletes: the three call sites in `ws.py`
-are expected to survive the change untouched.
-
-The boundary that keeps this honest is the same one the scope cuts kept (#L296): persistence and the
-leaderboard are keyed to `users.auth0_id`, so an account is a row in `users` and nothing a socket
-asserts about itself.
-
-One import breaks the project's habit on purpose: `from src import config` and `config.DEV_AUTH` at
-call time, not `from src.config import DEV_AUTH`. A name imported at module load is frozen at whatever
-it was when the file was read, and a toggle a test cannot flip is a toggle whose OFF path is untested.
+No provider: `algorithms=[ALGORITHM]` is pinned so `alg: none` cannot arrive, and `exp` is required.
+Read `config` at call time, never by name, so a test can change the secret and the TTL.
 """
 
+import base64
+import binascii
+import hashlib
+import hmac
+import secrets
+import time
+
+import jwt
+
 from src import config
-from src.models import User, UserCreate
+from src.models import User
 from src.repositories import user_repository
 
-DEV_PREFIX = "dev:"
-DEV_NAME_MAX = 24          # the wire's own limit on a display name (`CreateRoomPayload`), so one
-                           # number governs both — `UserCreate` allows 30 and would be a second story
+ALGORITHM = "HS256"
+PBKDF2_SCHEME = "pbkdf2_sha256"
+SUBJECT_PREFIX = "local:"      # what `users.auth0_id` holds now; the column kept its name (D-027)
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def hash_password(password: str) -> str:
+    """`pbkdf2_sha256$iterations$salt$hash` — self-describing, so the cost can rise without a migration."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, config.PBKDF2_ITERATIONS)
+    return f"{PBKDF2_SCHEME}${config.PBKDF2_ITERATIONS}${_b64(salt)}${_b64(digest)}"
+
+
+def verify_password(password: str, stored: str | None) -> bool:
+    """False for NULL, for a malformed string, and for a wrong password — one answer, three causes."""
+    if not stored:
+        return False
+    try:
+        scheme, iterations, salt, digest = stored.split("$")
+        check = hashlib.pbkdf2_hmac("sha256", password.encode(), _unb64(salt), int(iterations))
+    except (binascii.Error, ValueError):
+        return False
+    if scheme != PBKDF2_SCHEME:
+        return False
+    return hmac.compare_digest(_b64(check), digest)
+
+
+# Verified against when no username matches, so a wrong username costs what a wrong password costs.
+# Without it, "no such user" answers ~100 ms sooner than "wrong password" and the latency is a list of
+# accounts. Costs one derivation at import; the salt is thrown away.
+DUMMY_HASH = hash_password(secrets.token_urlsafe(24))
+
+
+def create_token(user: User) -> str:
+    """`sub` is the user id as a string, which is what JWT's subject claim is defined to be."""
+    now = int(time.time())
+    return jwt.encode(
+        {"sub": str(user.id), "username": user.username, "iat": now,
+         "exp": now + config.JWT_TTL_SECONDS},
+        config.JWT_SECRET, algorithm=ALGORITHM)
+
+
+def decode_token(token: str) -> dict | None:
+    """Claims, or None. Expired, forged and malformed all mean the same thing to every caller."""
+    try:
+        return jwt.decode(token, config.JWT_SECRET, algorithms=[ALGORITHM],
+                          options={"require": ["exp", "sub"]})
+    except jwt.PyJWTError:
+        return None
 
 
 async def resolve_user(conn, token: str | None) -> User | None:
-    """Token -> a `users` row, or None for a guest. Creates the row the first time it sees an account.
-
-    Returns None rather than raising for every kind of "I cannot honour this", because the three cases
-    mean different things to the three callers: joining without a token is a guest (normal), joining
-    with one this build cannot read is also a guest (and the seat says so in the roster), while
-    `token_refresh` asks explicitly and therefore answers `INVALID_TOKEN` — that decision belongs to the
-    caller, which is the only one who knows whether somebody pressed something.
-    """
-    if not token or not config.DEV_AUTH or not token.startswith(DEV_PREFIX):
+    """Token -> a `users` row, or None for a guest. Verifies the signature, so it creates nothing."""
+    if not token or (claims := decode_token(token)) is None:
         return None
-
-    name = token[len(DEV_PREFIX):].strip()
-    if not 1 <= len(name) <= DEV_NAME_MAX:
-        return None                                  # empty, whitespace, or longer than the wire allows
-
-    auth0_id = f"dev|{name}"                         # the shape a real subject claim has, so the column
-                                                     # does not change shape when F6 arrives
-    if (existing := await user_repository.get_user_by_auth0_id(conn, auth0_id)) is not None:
-        return existing
-
-    # First sight of this account. `create_user` commits — deliberately not the single-commit rule
-    # #L221 asks of the game's write: an account appearing is its own unit of work, and it happens when
-    # somebody joins, long before anybody knows what game it will end up in. The username is the token's
-    # own name rather than a display name, because risk #L256 is real (nothing makes `users.username`
-    # unique or moderate it) and this is the only name this build has any right to store.
-    return await user_repository.create_user(conn, UserCreate(auth0_id=auth0_id, username=name))
+    try:
+        user_id = int(claims["sub"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return await user_repository.get_user(conn, user_id)

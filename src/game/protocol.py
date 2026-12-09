@@ -25,7 +25,7 @@ from src.config import MAX_PLAYERS, ROOM_CODE_LENGTH, ROUNDS_RANGE
 
 class CreateRoomPayload(BaseModel):
     display_name: str = Field(..., min_length=1, max_length=24, description="Shown in the lobby; picked limit, the roadmap gives none")
-    token: str | None = Field(None, max_length=2048, description="Auth0 token; absent means guest (DEV_AUTH stub until F6)")
+    token: str | None = Field(None, max_length=2048, description="Our own HS256 JWT from /api/login; absent means guest")
 
 
 class JoinRoomPayload(BaseModel):
@@ -41,10 +41,8 @@ class ResumePayload(BaseModel):
     The other two were written for the design that got cut and cannot be dropped, only demoted —
     as long as either was required, the frame the card's own demo needs could not be sent at all:
 
-      * `token` was required, and there are no tokens. DEV_AUTH is F6 (#L168's stub), so every
-        player today is a guest with none. It stays, optional, for F6 to start CHECKING rather
-        than to start carrying: until then a `player_id` is the only claim a seat can make, and
-        it is a weak one (see api/ws.py `_find_seat`).
+      * `token` was required, and there were no tokens to send. It stays optional, which is what
+        keeps guest play working; `resume` still does not check one (api/ws.py `_find_seat`).
       * `last_seq` was the replay buffer's cursor and nothing reads it — #L211: "only its consumer
         is gone". Kept with a default so a client that does not know about it still parses, and so
         adding a buffer later changes no frame.

@@ -20,6 +20,8 @@ index, its FK — is what these run against rather than a convenient subset of i
 
 import pytest
 
+from src import config
+from src.api.auth import create_token, decode_token, hash_password
 from src.game import state
 from src.game.state import Phase
 from src.models import UserCreate
@@ -34,6 +36,22 @@ async def db():
     conn = await connect(":memory:")
     yield conn
     await conn.close()
+
+
+@pytest.fixture(autouse=True)
+def _fast_pbkdf2(monkeypatch):
+    """1000 rounds instead of the production 240 000: the cost is real, the wait in a test is not."""
+    monkeypatch.setattr(config, "PBKDF2_ITERATIONS", 1_000)
+
+
+async def token_for(conn, name: str = "ada") -> str:
+    """A real token for a real row, the way /api/register hands one out. Idempotent per connection."""
+    user = await user_repository.get_user_by_username(conn, name)
+    if user is None:
+        user = await user_repository.create_account(
+            conn, auth0_id="local:" + name, username=name,
+            password_hash=hash_password("right horse battery staple"))
+    return create_token(user)
 
 
 async def account(conn, name: str) -> int:
@@ -178,15 +196,8 @@ async def test_a_host_without_an_auth0_id_is_not_persisted(db):
 
 # --- step 3: the seat, and the account behind it -------------------------------------------
 #
-# `resolve_user` verifies nothing (D-026), so what is worth testing here is the SHAPE of the seam: that
-# a token arrives at one function, that it produces a `users` row exactly once, that the toggle really
-# switches it off, and that the answer reaches the seat rather than the frame. F6's `tests/test_auth.py`
-# will hold the verification tests; there is nothing to verify yet, and a test for an absent check is a
-# test of a wish.
-#
-# One test is deliberately NOT here: "logged in after round 1, and round 1's points are still credited"
-# — the sentence #L221 is really about. It needs the write of the result to exist, which is step 4, and
-# written today it would assert that nothing was written.
+# Since F6 a token is a signed JWT and `tests/test_auth.py` owns that question. What is owned here is
+# that the answer reaches the SEAT, because the seat is what `record_game` reads when the game ends.
 
 @pytest.fixture
 async def app_db(client):
@@ -204,51 +215,6 @@ async def app_db(client):
     await conn.close()
 
 
-# --- the resolver, without a socket ----------------------------------------------------
-
-async def test_a_dev_token_names_an_account_and_creates_it_once(db):
-    from src.api.auth import resolve_user
-
-    first = await resolve_user(db, "dev:ada")
-    second = await resolve_user(db, "dev:ada")
-
-    assert first is not None and first.id == second.id, "the second sighting must not mint a second account"
-    assert first.auth0_id == "dev|ada" and first.username == "ada"
-    cursor = await db.execute("SELECT count(*) AS n FROM users")
-    assert (await cursor.fetchone())["n"] == 1
-
-    other = await resolve_user(db, "dev:bozena")
-    assert other.id != first.id, "and a different name is a different account"
-
-
-async def test_no_token_and_a_token_this_build_does_not_read_are_both_no_account(db):
-    """Four kinds of None, because the caller cannot tell them apart and shouldn't have to: no token
-    (the ordinary guest), an empty one, a real-looking JWT from a provider that no longer exists here,
-    and `dev:` with nothing after it.
-    """
-    from src.api.auth import resolve_user
-
-    for token in (None, "", "eyJhbGciOiJIUzI1NiJ9.e30.abc", "dev:", "dev:    "):
-        assert await resolve_user(db, token) is None, f"{token!r} should not be an account"
-
-    cursor = await db.execute("SELECT count(*) AS n FROM users")
-    assert (await cursor.fetchone())["n"] == 0, "refusing a token must not leave a row behind"
-
-
-async def test_turning_dev_auth_off_closes_the_seam(db, monkeypatch):
-    """#L230's sentence, tested: a toggle that cannot be switched off is not a toggle, it is a login
-    bypass with a default. Read through `config.DEV_AUTH` rather than imported by name precisely so this
-    test can be written at all.
-    """
-    from src import config
-    from src.api.auth import resolve_user
-
-    assert await resolve_user(db, "dev:ada") is not None, "open by default in dev"
-
-    monkeypatch.setattr(config, "DEV_AUTH", False)
-    assert await resolve_user(db, "dev:ada") is None, "and shut by the toggle"
-
-
 # --- the seat, over a socket ------------------------------------------------------------
 
 async def test_joining_with_a_token_seats_an_account(client, app_db):
@@ -256,16 +222,15 @@ async def test_joining_with_a_token_seats_an_account(client, app_db):
     `Room.handle()` never sees a connection (#L24) — but the effect has to be visible on the seat,
     because the seat is what `record_game` reads when the game ends.
     """
-    from src.api.auth import resolve_user
 
     with client.websocket_connect("/ws") as socket:
         wire = Wire(socket)
-        wire.send("create_room", display_name="ada", token="dev:ada")
+        wire.send("create_room", display_name="ada", token=await token_for(app_db, "ada"))
         code = wire.until("room_joined")["data"]["room_state"]["code"]
 
     seat = next(iter(client.app.state.rooms[code].players.values()))
     assert seat.user_id is not None, "a seat that arrived with a token is not a guest"
-    assert seat.user_id == (await resolve_user(app_db, "dev:ada")).id
+    assert seat.user_id == int(decode_token(await token_for(app_db, "ada"))["sub"])
 
     # ...and NOT on the wire: an account is not something the room is told about anybody.
     assert "user_id" not in wire.seen[0]["data"]["you"], "#L113-125 has no field for an account"
@@ -301,7 +266,7 @@ async def test_token_refresh_upgrades_a_seat_mid_game(client, app_db):
         pid = next(iter(client.app.state.rooms[code].players))
         assert client.app.state.rooms[code].players[pid].user_id is None
 
-        wire.send("token_refresh", token="dev:ada")
+        wire.send("token_refresh", token=await token_for(app_db, "ada"))
         wire.send("set_settings", city="Prague", rounds=3)
         assert wire.until("lobby_updated")["data"]["settings"] == {"city": "Prague", "rounds": 3}
         assert [f["t"] for f in wire.seen] == ["room_joined", "lobby_updated"], \
@@ -309,7 +274,7 @@ async def test_token_refresh_upgrades_a_seat_mid_game(client, app_db):
         assert client.app.state.rooms[code].players[pid].user_id is not None, "upgraded, quietly"
 
     cursor = await app_db.execute("SELECT auth0_id FROM users")
-    assert [r["auth0_id"] for r in await cursor.fetchall()] == ["dev|ada"]
+    assert [r["auth0_id"] for r in await cursor.fetchall()] == ["local:ada"]
 
 
 async def test_the_upgrade_travels_through_the_rooms_own_queue(client, app_db, monkeypatch):
@@ -336,7 +301,7 @@ async def test_the_upgrade_travels_through_the_rooms_own_queue(client, app_db, m
         wire = Wire(socket)
         wire.send("create_room", display_name="ada")
         wire.until("room_joined")
-        wire.send("token_refresh", token="dev:ada")
+        wire.send("token_refresh", token=await token_for(app_db, "ada"))
         wire.send("set_settings", city="Prague", rounds=3)      # the frame that proves the turn ran
         wire.until("lobby_updated")
 
@@ -410,7 +375,7 @@ async def test_a_finished_game_is_written_and_the_leaderboard_reads_it(client, g
 
     with client.websocket_connect("/ws") as socket:
         wire = Wire(socket)
-        wire.send("create_room", display_name="ada", token="dev:ada")
+        wire.send("create_room", display_name="ada", token=await token_for(game_db, "ada"))
         code = wire.until("room_joined")["data"]["room_state"]["code"]
         wire.send("set_settings", city="Prague", rounds=3)
         wire.send("start_game")
@@ -462,7 +427,7 @@ async def test_a_guest_upgraded_mid_game_is_credited_for_the_whole_game(client, 
         first_round_points = next(r["points"] for r in ended["results"] if r["player_id"] == pid)
         assert first_round_points > 0, "scored round 1 as a guest"
 
-        wire.send("token_refresh", token="dev:ada")        # AFTER the points were earned
+        wire.send("token_refresh", token=await token_for(game_db, "ada"))        # AFTER the points were earned
         for _rest in range(2):
             # Every remaining round guessed, like round 1 was. A solo room closes a round when its one
             # seat submits, so a round nobody guesses does not fail — it idles for ROUND_SECONDS and
@@ -504,7 +469,7 @@ async def test_a_failed_write_is_declared_and_the_room_survives_it(client, game_
 
     with client.websocket_connect("/ws") as socket:
         wire = Wire(socket)
-        wire.send("create_room", display_name="ada", token="dev:ada")
+        wire.send("create_room", display_name="ada", token=await token_for(game_db, "ada"))
         code = wire.until("room_joined")["data"]["room_state"]["code"]
         wire.send("set_settings", city="Prague", rounds=3)
         wire.send("start_game")
@@ -560,7 +525,7 @@ async def test_play_again_returns_the_room_to_its_own_lobby(client, game_db, mon
 
     with client.websocket_connect("/ws") as socket:
         wire = Wire(socket)
-        wire.send("create_room", display_name="ada", token="dev:ada")
+        wire.send("create_room", display_name="ada", token=await token_for(game_db, "ada"))
         code = wire.until("room_joined")["data"]["room_state"]["code"]
         pid = next(iter(client.app.state.rooms[code].players))
         wire.send("set_settings", city="Prague", rounds=3)
@@ -627,7 +592,7 @@ async def test_two_games_in_one_room_are_two_rows_and_one_sum(client, game_db, m
 
     with client.websocket_connect("/ws") as socket:
         wire = Wire(socket)
-        wire.send("create_room", display_name="ada", token="dev:ada")
+        wire.send("create_room", display_name="ada", token=await token_for(game_db, "ada"))
         code = wire.until("room_joined")["data"]["room_state"]["code"]
         wire.send("set_settings", city="Prague", rounds=3)
 
@@ -709,7 +674,7 @@ async def test_the_leaderboard_shows_the_account_that_just_finished(client, game
 
     with client.websocket_connect("/ws") as socket:
         wire = Wire(socket)
-        wire.send("create_room", display_name="ada", token="dev:ada")
+        wire.send("create_room", display_name="ada", token=await token_for(game_db, "ada"))
         wire.until("room_joined")
         wire.send("set_settings", city="Prague", rounds=3)
         won = play_to_the_end(wire)["standings"][0]["score"]

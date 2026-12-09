@@ -21,15 +21,26 @@ data/guessbnb.db and run the scraper again, README "Reset completely from everyt
 """
 
 SCHEMA = """
+-- F6 (D-027): accounts are ours now. `password_hash` is one self-describing string --
+-- pbkdf2_sha256$iterations$salt$hash -- so the cost parameter can rise without another migration, and
+-- algorithm/salt/hash cannot disagree with each other the way two separate columns can. NULL means the
+-- row cannot log in (a row written before F6, or one made outside /api/register).
+-- `auth0_id` keeps its name and means the subject claim; ours is local:<username>. Renaming it would
+-- cost the delete-and-rebuild path below for nothing but a nicer word.
 CREATE TABLE IF NOT EXISTS users (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    auth0_id     TEXT    NOT NULL UNIQUE,
-    username     TEXT    NOT NULL,
-    global_score INTEGER NOT NULL DEFAULT 0 CHECK (global_score >= 0),
-    created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    auth0_id      TEXT    NOT NULL UNIQUE,
+    username      TEXT    NOT NULL,
+    password_hash TEXT,
+    global_score  INTEGER NOT NULL DEFAULT 0 CHECK (global_score >= 0),
+    created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_score ON users (global_score DESC);
+
+-- The username IS the credential now, so it has to be unique. NOCASE, because `You` and `you` must not
+-- be two accounts and two leaderboard entries.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username ON users (username COLLATE NOCASE);
 
 CREATE TABLE IF NOT EXISTS listings (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,

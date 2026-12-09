@@ -14,6 +14,23 @@ async def create_user(conn: aiosqlite.Connection, data: UserCreate) -> User:
     return await get_user(conn, cursor.lastrowid)
 
 
+async def create_account(conn, *, auth0_id: str, username: str, password_hash: str) -> User:
+    """Registration writes all three identity columns at once; a row without a hash cannot log in."""
+    cursor = await conn.execute(
+        "INSERT INTO users (auth0_id, username, password_hash) VALUES (?, ?, ?)",
+        (auth0_id, username, password_hash),
+    )
+    await conn.commit()
+    return await get_user(conn, cursor.lastrowid)
+
+
+async def get_user_by_username(conn: aiosqlite.Connection, username: str) -> User | None:
+    """NOCCASE lookup, so login matches the unique index rather than arguing with it."""
+    cursor = await conn.execute("SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,))
+    row = await cursor.fetchone()
+    return User(**dict(row)) if row else None
+
+
 async def get_user(conn: aiosqlite.Connection, user_id: int) -> User | None:
     cursor = await conn.execute("SELECT * FROM users WHERE id = ?", (user_id,))
     row = await cursor.fetchone()
@@ -46,9 +63,8 @@ async def delete_user(conn: aiosqlite.Connection, user_id: int) -> bool:
 async def get_user_by_auth0_id(conn: aiosqlite.Connection, auth0_id: str) -> User | None:
     """The read every identity path needs: the account behind an Auth0 subject claim.
 
-    `get_user` looks up by PRIMARY KEY, which nothing outside the database knows. F5's dev seam and
-    F6's real verification both answer the same question first — do I already have this person? —
-    and `users.auth0_id` is the column that holds the answer (`ERD.drawio`, "Unique").
+    `get_user` looks up by PRIMARY KEY, which nothing outside the database knows. `users.auth0_id`
+    holds the subject claim — `local:<username>` since F6 (`ERD.drawio`, "Unique").
     """
     cursor = await conn.execute("SELECT * FROM users WHERE auth0_id = ?", (auth0_id,))
     row = await cursor.fetchone()

@@ -158,11 +158,10 @@ def _find_seat(app, player_id: str) -> tuple[Room, Player] | None:
     two rooms at once, so the scan is exact, needs no state and cannot drift.
 
     This is also the whole of F4's seat authentication, and it deserves to be said out loud rather
-    than left as an absence: a player_id is a bearer credential nobody proved possession of. F5/3
-    changed one half of that sentence and not the other — `DEV_AUTH` exists now, so a token CAN name an
-    account — but `resume` does not compare the one it is offered against the seat it is handed, because
-    #L221 mandates the upgrade for `token_refresh` and nothing asks for it here. Anyone who guessed a
-    live uuid4 could still sit in that seat and watch. Q-013 stays open, and F6 is where it closes.
+    than left as an absence: a player_id is a bearer credential nobody proved possession of. F6 made
+    tokens real but did not change this — `resume` does not compare a token against the seat it is
+    handed, because #L221 mandates the upgrade for `token_refresh` and nothing asks for it here. Anyone
+    who guessed a live uuid4 could still sit in that seat and watch. Q-013 stays open.
     """
     for room in app.state.rooms.values():
         if (player := room.players.get(player_id)) is not None:

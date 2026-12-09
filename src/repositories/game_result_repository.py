@@ -25,7 +25,7 @@ def _by_account(standings: list[dict]) -> dict[int, dict]:
     """Standings, folded onto the account behind each seat — and this folding is load-bearing.
 
     Two seats in one room can hold the SAME account. That is not a hypothetical the schema invented:
-    one browser, two tabs, the same dev token on both joins gives two seats, and `_standings()` is a
+    one browser, two tabs, the same token on both joins gives two seats, and `_standings()` is a
     list of seats, so it says that account twice over. `uq_game_result` would then write one row and
     `INSERT OR IGNORE` would silently drop the other — while a naive per-seat bump counted both, and
     `global_score` would no longer be the sum of the rows anyone can read back (#L223's exactness).
