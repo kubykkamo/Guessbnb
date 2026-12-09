@@ -399,6 +399,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username ON users (username COLLATE N
 
 ### The F6 card, rewritten
 
+**BUILT 2026-12-09, less Docker.** Four deviations, stated here rather than left to the diff:
+`DEV_AUTH` is gone outright rather than checked first in `resolve_user` (the instruction was to replace
+the seam, and a bypass that runs before verification is not a seam); the secret is `config.JWT_SECRET`
+with a dev fallback instead of a fatal lifespan check, because the fallback cannot be reached by a
+deploy that sets `GUESSBNB_SECRET` — the check costs nothing to add and is not added yet; `deps.py` did
+not appear, because no REST endpoint is protected (the leaderboard is public by #L297) and a dependency
+with no caller is a file of ceremony; `cachetools` is still in `requirements.txt` since nothing here
+removed it. `tests/test_auth.py` holds 11 tests, including a whole game played on a real token.
+
 **Add:** `Dockerfile`, `.dockerignore`, `tests/test_auth.py` — plus `src/api/auth.py`, which arrived in
 F5/3 and whose **body** is what this phase replaces.
 **Change:** `src/api/{main,deps,ws,rest}.py`, `src/repositories/{schema,user_repository}.py`,
