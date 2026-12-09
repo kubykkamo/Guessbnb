@@ -103,6 +103,29 @@
     <button id="join" class="btn">Join room</button>
   </section>
 
+  <!-- F6: our own accounts. Optional, because a guest seat still plays a whole game. -->
+  <section class="card stack">
+    <h2>Account</h2>
+    <div id="signedOut" class="stack">
+      <label class="field">
+        <span>Username</span>
+        <input id="username" maxlength="24" placeholder="ada" autocomplete="username">
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input id="password" type="password" maxlength="128" placeholder="at least 8 characters"
+               autocomplete="current-password">
+      </label>
+      <button id="login" class="btn primary">Log in</button>
+      <button id="register" class="btn">Register</button>
+      <p class="hint">Only a signed-in seat is written to the global leaderboard; a guest plays for nothing.</p>
+    </div>
+    <div id="signedIn" class="stack" hidden>
+      <p class="muted" id="whoami"></p>
+      <button id="logout" class="btn">Log out</button>
+    </div>
+  </section>
+
   <!-- display_name is min_length=1 on the wire, so asking once here beats prompting on both
        buttons. 24 characters is the same payload's max_length. -->
   <p class="hint">The name is what other seats see, 1–24 characters.</p>

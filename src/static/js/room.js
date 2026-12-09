@@ -6,7 +6,7 @@
 // thing to be wrong — the same reason the seat list is replaced by lobby_updated rather than
 // appended to optimistically.
 
-import { RoomSocket, forgetYou, globalLeaderboard, readYou, rememberYou } from "./ws.js";
+import { RoomSocket, forgetYou, globalLeaderboard, readToken, readYou, rememberYou } from "./ws.js";
 import { $, banner, countdown, logFrame, panel } from "./ui.js";
 import { initLobby } from "./lobby.js";
 import * as guess from "./guess.js";
@@ -22,9 +22,11 @@ const joinCode = (params.get("code") ?? "").toUpperCase();
 // about the current guard list rather than a feature anyone specified.
 const waitingForNobody = params.has("solo");
 
+// F6: whatever token this browser holds rides along, and `null` is a guest seat. The room is told only
+// the resulting integer (ws.py resolves the token), so this is the whole of the client's auth surface.
 const opening = joinCode
-  ? { t: "join_room", data: { code: joinCode, display_name: displayName } }
-  : { t: "create_room", data: { display_name: displayName } };
+  ? { t: "join_room", data: { code: joinCode, display_name: displayName, token: readToken() } }
+  : { t: "create_room", data: { display_name: displayName, token: readToken() } };
 
 // F4's rejoin, and the reason this page can be reloaded at all. A reload keeps the query string and
 // loses the socket, and `join_room` into a room that already left LOBBY is refused with 4003 — so a

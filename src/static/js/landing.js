@@ -14,7 +14,7 @@
 // it reads any stored seat as "this browser was already seated here". The rule the two screens share:
 // ARRIVING here means a new seat, RELOADING the room page means the same seat.
 
-import { forgetYou } from "./ws.js";
+import { clearAccount, forgetYou, readAccount, saveAccount, signIn } from "./ws.js";
 
 const $ = (id) => document.getElementById(id);
 const show = (message) => { $("error").textContent = message; $("error").hidden = !message; };
@@ -57,3 +57,45 @@ $("join").onclick = () => {
 for (const id of ["code", "name"]) {
   $(id).addEventListener("keydown", (event) => { if (event.key === "Enter") $("join").click(); });
 }
+
+// --- F6: our own accounts -------------------------------------------------------------
+// Two blocks, one visible at a time. Nothing here blocks the room buttons: a failed login is a banner,
+// and the player can still create a room as a guest.
+
+function paintIn(username) {
+  $("signedOut").hidden = true;
+  $("signedIn").hidden = false;
+  $("whoami").textContent = `Signed in as ${username} — finished games are saved to the leaderboard.`;
+  $("name").value ||= username;              // the seat name is the account name unless typed over
+}
+
+function paintOut() {
+  $("signedIn").hidden = true;
+  $("signedOut").hidden = false;
+}
+
+async function authenticate(path, button) {
+  const username = $("username").value.trim();
+  const password = $("password").value;
+  if (!username || !password) { show("Both a username and a password, please."); return; }
+
+  button.disabled = true;
+  try {
+    const session = await signIn(path, { username, password });
+    saveAccount(session);
+    paintIn(session.username);
+    show("");
+  } catch (error) {
+    show(error.message);                      // 401, 409 "That username is taken", or no server
+  } finally {
+    button.disabled = false;
+  }
+}
+
+$("login").onclick = (event) => authenticate("/api/login", event.currentTarget);
+$("register").onclick = (event) => authenticate("/api/register", event.currentTarget);
+$("logout").onclick = () => { clearAccount(); paintOut(); show(""); };
+$("password").addEventListener("keydown", (event) => { if (event.key === "Enter") $("login").click(); });
+
+const stored = readAccount();
+stored ? paintIn(stored.username) : paintOut();

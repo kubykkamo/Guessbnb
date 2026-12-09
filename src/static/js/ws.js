@@ -96,6 +96,37 @@ export async function globalLeaderboard(fetchImpl = fetch) {
   return (await response.json()).leaderboard ?? [];
 }
 
+// F6's account, kept across tabs — `{ token, username }`, and absent means guest. localStorage rather
+// than sessionStorage because "log in once, open a second tab, still counted" is the point of an account.
+const ACCOUNT_KEY = "guessbnb.account";
+
+export function readAccount() {
+  try {
+    return JSON.parse(localStorage.getItem(ACCOUNT_KEY)) ?? null;
+  } catch {
+    return null;                              // a hand-edited value is no account
+  }
+}
+
+export function saveAccount(session) { localStorage.setItem(ACCOUNT_KEY, JSON.stringify(session)); }
+export function clearAccount() { localStorage.removeItem(ACCOUNT_KEY); }
+export function readToken() { return readAccount()?.token ?? null; }
+
+// /api/login and /api/register, which answer with our own HS256 token. FastAPI's 422 carries `detail` as
+// a list of problems, so only a string detail is worth showing the player verbatim.
+export async function signIn(path, body, fetchImpl = fetch) {
+  const response = await fetchImpl(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const detail = (await response.json().catch(() => ({})))?.detail;
+    throw new Error(typeof detail === "string" ? detail : `${path} answered ${response.status}`);
+  }
+  return response.json();
+}
+
 // The seat this browser was handed, kept for F4's `resume`. Written on every `room_joined` and read
 // when a socket opens, which is what turns a reload from "you are locked out of your own game"
 // (roadmap #L307) into a rejoin of the seat you already had.
