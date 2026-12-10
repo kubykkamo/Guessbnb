@@ -1,0 +1,13 @@
+image: python:3.11-slim
+
+pipelines:
+  default:
+    - step:
+        name: Test backend & JS syntax
+        caches:
+          - pip
+        script:
+          - apt-get update && apt-get install -y --no-install-recommends nodejs
+          - pip install -r requirements.txt pytest
+          - pytest -q
+          - for f in src/static/js/*.js; do node --check "$f" || exit 1; done
