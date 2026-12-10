@@ -268,15 +268,17 @@ def _wire(app, room, event):            # state.py event -> wire model, the #L24
             return EvtGuessCount(seq=_next_seq(app, room.room_code),
                                  data=GuessCountPayload(n=n, of=of))
 
-        case RoundEnded(actual_price=ap, results=rs, standings=st):
+        case RoundEnded(actual_price=ap, results=rs, standings=st, deadline_ms=dms):
             # Mapped a step early: the card lists RoundEnded under step 6, but step 5's Check is
             # "round_ended arrives immediately, long before the timer, with both results" — without
-            # this branch that sentence cannot be observed at all. `round` and `deadline_ms` ride on
-            # the state event since step 3 and have nowhere to go here: RoundEndedPayload has no
-            # such field, so the client still cannot tell WHICH round ended. Left as an open
-            # question rather than fixed sideways into the wire.
-            return EvtRoundEnded(seq=_next_seq(app, room.room_code),
-                                 data=RoundEndedPayload(actual_price=ap, results=rs, standings=st))
+            # this branch that sentence cannot be observed at all.
+            #
+            # `deadline_ms` goes out now, so the reveal can count down to the next round. `round` still
+            # has nowhere to go: RoundEndedPayload has no such field, so the client cannot tell WHICH
+            # round ended. Still the open item, still not fixed sideways into the wire.
+            return EvtRoundEnded(
+                seq=_next_seq(app, room.room_code),
+                data=RoundEndedPayload(actual_price=ap, results=rs, standings=st, deadline_ms=dms))
 
         case GameFinished(standings=st, persisted=persisted):
             # The frame that ends the game, and the reason step 3 cancels on this event rather than

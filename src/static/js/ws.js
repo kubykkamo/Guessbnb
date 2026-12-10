@@ -90,8 +90,8 @@ export async function knownCities(fetchImpl = fetch) {
 
 // F5's second read. Fails soft by contract: a player who finished a game should still see their own
 // standings if the board is unreachable, so the caller renders the error into the list, not the page.
-export async function globalLeaderboard(fetchImpl = fetch) {
-  const response = await fetchImpl("/api/leaderboard");
+export async function globalLeaderboard(limit = 10, fetchImpl = fetch) {
+  const response = await fetchImpl(`/api/leaderboard?limit=${limit}`);
   if (!response.ok) throw new Error(`/api/leaderboard answered ${response.status}`);
   return (await response.json()).leaderboard ?? [];
 }

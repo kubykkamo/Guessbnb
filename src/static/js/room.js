@@ -73,6 +73,7 @@ const socket = new RoomSocket({
 socket
   .on("room_joined", (data) => {
     me = data.you;
+    $("lost").hidden = true;
     rememberYou(me.player_id, data.room_state.code);      // the seat a later reload will `resume`
     $("roomCode").textContent = data.room_state.code;
     $("lobbyCode").textContent = data.room_state.code;
@@ -165,7 +166,16 @@ socket
       return;
     }
 
+    // A join this page was asked for, refused because the room does not exist: this page is about a
+    // room nobody is in, so say so where the player typed the code. `replace`, so Back does not walk
+    // forward into the same refusal. The landing page refills the boxes from `missing=`.
+    if (me === null && joinCode && !resuming && data.code === "NO_ROOM") {
+      location.replace(`/?missing=${joinCode}&name=${encodeURIComponent(displayName)}`);
+      return;
+    }
+
     banner(`${data.code}: ${data.message}`);
+    $("lost").hidden = me !== null;          // refused before seating: there is no room to be in
     guess.refused(data.code);
     // The socket is still open — every refusal in protocol.py is an event, not a close — so the seat
     // is intact and the only thing to undo is the optimistic button.

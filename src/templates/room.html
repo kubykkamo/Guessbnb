@@ -34,8 +34,17 @@
 
   <p id="banner" class="error" role="status" hidden></p>
 
+  <!-- Shown when a command was refused BEFORE this page was ever seated — a wrong room code, mostly.
+       The lobby would otherwise sit here looking like a room the player is in, with nothing in it. -->
+  <p id="lost" class="stub" hidden>
+    <a href="/">Back to the landing page</a> — check the code, or create a room of your own.
+  </p>
+
   <!-- ---------------- lobby ---------------- -->
-  <section data-panel="lobby">
+  <!-- Every panel ships HIDDEN. `panel()` reveals one, so before it has run — script still loading, a
+       join refused, a join never sent — the page shows the banner and nothing else instead of all four
+       screens stacked on top of each other. -->
+  <section data-panel="lobby" hidden>
     <div class="split">
       <div class="card stack">
         <h2>Room lobby</h2>
@@ -69,7 +78,7 @@
   </section>
 
   <!-- ---------------- round ---------------- -->
-  <section data-panel="round">
+  <section data-panel="round" hidden>
     <div class="stack">
 
       <!-- Horní řádek: fotky vlevo, mapa vpravo -->
@@ -113,7 +122,9 @@
           <div class="row">
             <button id="submitGuess" class="btn primary">Submit guess</button>
             <span id="guessState" class="muted" role="status"></span>
-            <strong id="countdown" class="remaining"> </strong>
+            <span class="remaining">
+            <strong id="countdown"></strong> <strong>remaining...</strong>
+            </span>
           </div>
         </div>
       </div>
@@ -121,23 +132,20 @@
     </div>
   </section>
   <!-- ---------------- reveal ---------------- -->
-  <section data-panel="reveal">
+  <section data-panel="reveal" hidden>
     <div class="card stack">
       <h2>Actual rate: <span id="actualPrice">—</span> CZK</h2>
       <table class="table"><thead><tr><th>Player</th><th>Guessed</th><th>Error</th><th>Points</th>
         </tr></thead><tbody id="resultsRows"></tbody></table>
-      <!-- NO COUNTDOWN, and that is the wire's fault rather than this page's: RoundEndedPayload
-           carries no deadline_ms, so the frame that reveals the answer does not say when the next
-           round opens — the open item F3 step 5 left in ws.py's _wire. state.py arms the timer anyway
-           and hands over on its own (#L90), so the honest sentence beats a number nothing on the
-           wire supports. Add the countdown when the payload grows the field, not before. -->
-      <p class="muted">The next round opens by itself — nobody has to press anything. This page does
-        not know when, because <code>round_ended</code> carries no deadline.</p>
+      <!-- The reveal deadline rides on `round_ended`, which is what lets this count down at all — the
+           field state.py has carried since F3 step 3 and `_wire` used to drop. Clock-skew handling
+           (it reads REMAINING, never the deadline) is ui.js's `countdown` problem, not this page's. -->
+      <p class="muted">Next round in <strong id="revealCountdown">—</strong></p>
     </div>
   </section>
 
   <!-- ---------------- results ---------------- -->
-  <section data-panel="results">
+  <section data-panel="results" hidden>
     <div class="card stack">
       <h2>Final results</h2>
       <ol id="standingsRows" class="standings"></ol>

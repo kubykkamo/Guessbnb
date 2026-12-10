@@ -140,6 +140,7 @@ class RoundEndedPayload(BaseModel):
     actual_price: float = Field(..., ge=0, description="The real price of the listing")
     results: list[dict] = Field(..., description="Per player: guess, points, error_pct")
     standings: list[dict] = Field(..., description="Total score, ordered")
+    deadline_ms: int = Field(..., ge=0, description="Epoch ms when the reveal closes, #L90")
 
 
 class GameFinishedPayload(BaseModel):

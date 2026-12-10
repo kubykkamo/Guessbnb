@@ -1,138 +1,105 @@
 <!doctype html>
-<!-- index.html — the landing screen: its markup and its CSS here, its script in /static/js/landing.js.
+<!-- index.html — the landing screen. Styling is /static/css/app.css, the same file room.html uses,
+     so the two screens cannot drift apart; the script is /static/js/landing.js.
 
-     The stylesheet stayed inline because it is the subset this page uses and nothing else asks for
-     it. The script did not, because "needs no imports" was never a reason to keep a screen's logic
-     inside its markup; `landing.js` imports `forgetYou` from `ws.js`, which is what keeps the
-     sessionStorage key of a seat in exactly one file instead of two.
+     `#offline` ships VISIBLE and landing.js hides it: a page whose script never arrived has then said
+     so instead of offering buttons that do nothing, which is the one wrong answer #L307 names.
 
-     The consequence is stated rather than glossed: this page now needs the server for its buttons to
-     work. That retires the "opens by double-click, zero asset requests" property the first version of
-     this file was built around — and a module could not load over `file://` anyway, so the property
-     was already gone the moment the script left the page. What replaced it is one copy of one screen:
-     this file, served at `/` by main.py's mount, with no second copy at the repository root to drift.
-
-     `#offline` below ships VISIBLE and landing.js hides it. That inversion is the whole point: a page
-     whose script never arrived has then said so, instead of offering buttons that do nothing — the one
-     wrong answer the roadmap names (#L307).
-
-     It is a vanilla-JS shell per Guessbnb.docx ("čistě na Vanilla JS"), and it still sends nothing:
-     the buttons hand off by URL, because opening a socket just to create_room and then hang up would
-     seat a player and leave a ghost behind — and since F4 a ghost holds its seat, holds a score, and
-     holds the room alive through a whole grace window (config.ROOM_GRACE_SECONDS). The socket that
-     does the real work is room.js's.
+     It sends nothing. Both play buttons hand off by URL, because a socket opened here to `create_room`
+     and hung up would leave a seated ghost that holds its seat and the room's grace window (F4).
+     The socket that does the work is room.js's.
 -->
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GUESSBNB — guess the price and beat your friends</title>
-  <style>
-    :root {
-      --bg: #0f1115; --card: #191d26; --line: #2a3140; --ink: #eef1f6; --muted: #98a2b3;
-      --brand: #ff6b4a; --bad: #ff5d5d; --radius: 14px; --gap: 14px;
-      --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    }
-    @media (prefers-color-scheme: light) {
-      :root { --bg: #f6f7f9; --card: #fff; --line: #e3e6ec; --ink: #14181f; --muted: #5b6472; }
-    }
-    * { box-sizing: border-box; }
-    body { margin: 0; background: var(--bg); color: var(--ink);
-           font: 16px/1.45 var(--font); -webkit-text-size-adjust: 100%; }
-    .shell { max-width: 460px; margin: 0 auto; padding: 32px 16px 48px; }
-    .brand { text-align: center; margin-bottom: 24px; }
-    .logo { font-size: 30px; color: var(--brand); }
-    .brand h1 { margin: 0; letter-spacing: .12em; font-size: 30px; }
-    .tagline { margin: 6px 0 0; color: var(--muted); }
-    .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
-            padding: 16px; margin-bottom: var(--gap); }
-    .stack > * + * { margin-top: var(--gap); }
-    h2 { font-size: 17px; margin: 0; }
-    .hint, .muted { color: var(--muted); font-size: 13px; }
-    .btn { font: inherit; padding: 12px 16px; border-radius: 10px; cursor: pointer; width: 100%;
-           border: 1px solid var(--line); background: transparent; color: var(--ink); }
-    .btn:hover { border-color: var(--brand); }
-    .btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; font-weight: 600; }
-    .field { display: block; }
-    .field > span { display: block; font-size: 13px; color: var(--muted); margin-bottom: 5px; }
-    .field input { width: 100%; padding: 11px 12px; border-radius: 10px; font: inherit;
-                   border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
-    .field input#code { text-transform: uppercase; letter-spacing: .18em;
-                        font: 600 18px/1.2 ui-monospace, Menlo, monospace; }
-    .error { background: color-mix(in srgb, var(--bad) 14%, transparent); border: 1px solid var(--bad);
-             border-radius: 10px; padding: 10px 12px; margin: 0 0 var(--gap); font-size: 14px; }
-    #offline { border-left: 3px solid var(--brand); padding: 8px 12px; font-size: 13px;
-               color: var(--muted); background: color-mix(in srgb, var(--brand) 8%, transparent);
-               border-radius: 0 8px 8px 0; margin-bottom: var(--gap); }
-  </style>
+  <link rel="stylesheet" href="/static/css/app.css">
 </head>
 <body>
 <main class="shell">
-  <header class="brand">
-    <div class="logo" aria-hidden="true">⌂</div>
-    <h1>GUESSBNB</h1>
-    <p class="tagline">Guess the price and beat your friends!</p>
+  <header class="chrome">
+    <span class="logo" aria-hidden="true">⌂</span>
+    <strong class="wordmark">GUESSBNB</strong>
+    <span class="right chip" id="accountState">not signed in</span>
   </header>
 
-  <!-- Visible by default, and hidden by /static/js/landing.js — see this file's header. -->
-  <p id="offline">These buttons need the served app: this page's script is loaded from
+  <!-- Visible by default, and hidden by landing.js — see this file's header. -->
+  <p id="offline" class="stub">These buttons need the served app: this page's script is loaded from
     <code>/static/js/landing.js</code>, and without it nothing here is wired up. Run
     <code>uvicorn src.api.main:app --reload</code> and open the page the server serves.</p>
 
   <p id="error" class="error" role="status" hidden></p>
 
-  <section class="card stack">
-    <!-- "Play solo" is enabled because the server lets it: _start_game has no minimum-players guard
-         and one seat is everyone the round was waiting for. That is observed behaviour, not a
-         decision anyone made — if solo should be illegal, the guard belongs in state.py. -->
-    <button id="create" class="btn primary">Create room</button>
-    <button id="solo" class="btn">Play solo</button>
-  </section>
+  <div class="split">
+    <div class="stack">
+      <section class="card stack">
+        <div>
+          <h2>Welcome in GUESSBNB</h2>
+          <p class="lede">Guess the price and beat your friends!</p>
+        </div>
 
-  <section class="card stack">
-    <h2>Join room</h2>
-    <label class="field">
-      <span>Room code</span>
-      <input id="code" maxlength="6" placeholder="4KL6DC" autocomplete="off"
-             spellcheck="false" autocapitalize="characters">
-    </label>
-    <label class="field">
-      <span>Your name</span>
-      <input id="name" maxlength="24" placeholder="Pepa" autocomplete="nickname">
-    </label>
-    <button id="join" class="btn">Join room</button>
-  </section>
+        <!-- "Play solo" is enabled because the server lets it: _start_game has no minimum-players
+             guard, so one seat is everyone the round was waiting for. Observed behaviour, not a rule. -->
+        <button id="solo" class="btn primary wide">Play solo</button>
+        <button id="create" class="btn alt wide">Create room</button>
 
-  <!-- F6: our own accounts. Optional, because a guest seat still plays a whole game. -->
-  <section class="card stack">
-    <h2>Account</h2>
-    <div id="signedOut" class="stack">
-      <label class="field">
-        <span>Username</span>
-        <input id="username" maxlength="24" placeholder="ada" autocomplete="username">
-      </label>
-      <label class="field">
-        <span>Password</span>
-        <input id="password" type="password" maxlength="128" placeholder="at least 8 characters"
-               autocomplete="current-password">
-      </label>
-      <button id="login" class="btn primary">Log in</button>
-      <button id="register" class="btn">Register</button>
-      <p class="hint">Only a signed-in seat is written to the global leaderboard; a guest plays for nothing.</p>
+        <h3>Join room</h3>
+        <div class="code" id="codeBoxes" role="group" aria-label="Room code">
+          <input maxlength="1" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Character 1">
+          <input maxlength="1" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Character 2">
+          <input maxlength="1" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Character 3">
+          <input maxlength="1" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Character 4">
+          <input maxlength="1" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Character 5">
+          <input maxlength="1" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Character 6">
+        </div>
+
+        <!-- display_name is min_length=1 on the wire and 24 at most, so asking once here beats prompting
+             on both buttons. Prefilled with the account name when there is one. -->
+        <label class="field">
+          <span>Your name</span>
+          <input id="name" maxlength="24" placeholder="Pepa" autocomplete="nickname">
+        </label>
+        <button id="join" class="btn wide">Join room</button>
+        <p class="hint">A room code is 6 characters. A name is what the other seats see.</p>
+      </section>
+
+      <!-- F6's own accounts, under the play card: a guest can play everything, so signing in is offered
+           beside the game rather than standing in front of it. -->
+      <section class="card stack">
+        <h3>Account</h3>
+        <div id="signedOut" class="stack">
+          <label class="field">
+            <span>Username</span>
+            <input id="username" maxlength="24" placeholder="ada" autocomplete="username">
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <input id="password" type="password" maxlength="128" placeholder="at least 8 characters"
+                   autocomplete="current-password">
+          </label>
+          <button id="login" class="btn primary wide">Log in</button>
+          <button id="register" class="btn wide">Register</button>
+          <p class="hint">Only a signed-in seat is written to the leaderboard; a guest plays for nothing.</p>
+        </div>
+        <div id="signedIn" class="stack" hidden>
+          <p class="muted" id="whoami"></p>
+          <button id="logout" class="btn wide">Log out</button>
+        </div>
+      </section>
     </div>
-    <div id="signedIn" class="stack" hidden>
-      <p class="muted" id="whoami"></p>
-      <button id="logout" class="btn">Log out</button>
-    </div>
-  </section>
 
-  <!-- display_name is min_length=1 on the wire, so asking once here beats prompting on both
-       buttons. 24 characters is the same payload's max_length. -->
-  <p class="hint">The name is what other seats see, 1–24 characters.</p>
+    <section class="card stack">
+      <h3>Global leaderboard</h3>
+      <table class="table">
+        <thead><tr><th>Ranking</th><th>Name</th><th>Total points</th></tr></thead>
+        <tbody id="leaderboardRows"><tr><td colspan="3" class="muted">loading…</td></tr></tbody>
+      </table>
+      <button id="more" class="btn wide" disabled>Load more...</button>
+    </section>
+  </div>
 </main>
 
-<!-- At the end of <body> so the elements exist by the time landing.js reaches for them. A module is
-     deferred anyway; the position is for the reader, and it matches room.html. -->
 <script type="module" src="/static/js/landing.js"></script>
 </body>
 </html>

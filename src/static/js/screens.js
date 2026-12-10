@@ -8,7 +8,7 @@
 // The map lives here too, and it is the only part of the client that talks to a third party
 // (tiles). See TILE_URL below for what that costs.
 
-import { $, czk, facts } from "./ui.js";
+import { $, countdown, czk, facts } from "./ui.js";
 
 // One constant to swap, because this line is a licence decision and not a preference: the OSM
 // Foundation's tile-usage policy rules its public tile server out for production and heavy traffic,
@@ -204,6 +204,7 @@ export function guessCount(data) {
 
 export function renderReveal(data) {
   $("actualPrice").textContent = czk(data.actual_price);
+  countdown(data.deadline_ms, $("revealCountdown"));   // it ticks into the element and returns nothing
   $("resultsRows").replaceChildren(...(data.results ?? []).map((row) => {
     const tr = document.createElement("tr");
     for (const cell of [row.display_name, `${czk(row.guess)} CZK`,

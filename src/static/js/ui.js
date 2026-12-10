@@ -53,7 +53,7 @@ export function countdown(deadlineMs, element, onDone) {
       onDone?.();
       return;
     }
-    element.textContent = `${(leftMs / 1000).toFixed(leftMs < 5000 ? 1 : 0)} s remaining...`;
+    element.textContent = `${(leftMs / 1000).toFixed(leftMs < 5000 ? 1 : 0)} s`;
   };
   countdown._timer = setInterval(tick, 100);
   tick();

@@ -1,6 +1,9 @@
 import json
 import pytest
-from src.game.protocol import decode_command, EvtError, CmdSetSettings, CmdJoinRoom
+from pydantic import ValidationError
+
+from src.game.protocol import (CmdJoinRoom, CmdSetSettings, EvtError, RoundEndedPayload,
+                          decode_command)
 import pprint
 
 
@@ -82,3 +85,16 @@ def test_room_code_must_be_exactly_six_characters(room_code, expected_error):
         assert isinstance(output, EvtError)
         # message is "<type> at <where>", so the failure names which field, not which code
         assert output.data.message == f"{expected_error} at join_room/data/code"
+
+
+def test_round_ended_has_to_say_when_the_reveal_closes():
+    """`deadline_ms` is required: a reveal frame that cannot say when it ends leaves the client
+    counting down from `undefined`, which ticks forever reading NaN.
+    """
+    complete = {"actual_price": 1200.0, "results": [], "standings": [], "deadline_ms": 1_700_000_000_000}
+    assert RoundEndedPayload(**complete).deadline_ms == complete["deadline_ms"]
+
+    missing = dict(complete)
+    missing.pop("deadline_ms")
+    with pytest.raises(ValidationError):
+        RoundEndedPayload(**missing)

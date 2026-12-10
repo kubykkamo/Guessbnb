@@ -22,6 +22,7 @@ import time
 import pytest
 
 import src.game.state as state
+from src import config
 from src.game.selection import select_game_listings
 from src.repositories.db import connect
 from tests.conftest import CountingConn, Tap, seed_city
@@ -229,6 +230,29 @@ async def test_a_guess_after_the_round_closed_is_refused_on_the_socket(live):
         assert tap.count("round_ended") == 1, "a second evaluation ran"
         # nothing was scored twice: the reveal's own standings are the only ones there are
         assert ended["data"]["standings"][0]["score"] == ended["data"]["results"][0]["points"]
+
+
+async def test_the_reveal_says_when_the_next_round_opens(live):
+    """`round_ended` carries the deadline the reveal screen counts down to, on the wire and end to end.
+
+    The bound is the point, not the presence: a `deadline_ms` that arrived as a copy of the round's own
+    30 s would still tick, at the wrong moment. `round_ended` fires as soon as the room has everybody's
+    guess, so the reveal window is measured from the frame itself.
+    """
+    async with ws_connect(live) as ws:
+        tap = Tap(ws)
+        await create_room(ws, "solo")
+        await press_on(tap)
+
+        opened = await first_round(tap)
+        await send(ws, "submit_guess", round=opened["round"], price=4321)
+        ended = await tap.until("round_ended", "error")
+        assert "deadline_ms" in ended["data"], f"the reveal frame cannot say when it ends: {ended['data']}"
+
+        left_ms = ended["data"]["deadline_ms"] - time.time() * 1000
+        assert 0 < left_ms <= (config.REVEAL_SECONDS + 2) * 1000, (
+            f"{left_ms / 1000:.1f} s left, expected about {config.REVEAL_SECONDS} — the wrong deadline "
+            "rode out")
 
 
 async def test_todays_token_is_yesterdays_answer_rejected(live):

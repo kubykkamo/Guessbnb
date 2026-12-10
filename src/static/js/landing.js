@@ -1,34 +1,42 @@
-// The landing screen's script, loaded by index.html. Out of the HTML because the page is served like
-// every other screen now: main.py mounts src/templates at "/" and src/static at "/static", so a copy
-// of this screen that opens off disk buys nothing any more — and a module could not load off `file://`
-// anyway, which is the honest end of the "self-contained landing page" idea rather than a regression.
-//
-// It still sends nothing. Both buttons hand off by URL, because opening a socket here just to
-// `create_room` and then hang up would seat a player and leave a ghost — and since F4 a ghost is not
-// free: it holds its seat, holds a score, and holds the room alive through a whole grace window
-// (config.ROOM_GRACE_SECONDS). The socket that does the real work belongs to room.js.
-//
-// One line here belongs to F4 and to nothing else: a deliberate visit CLEARS the stored seat, in `go`
-// below. sessionStorage outlives the game, so without that the "Create room" button ten minutes after
-// a game would `resume` into the OLD room — a `new=1` URL carries no code for room.js to compare, and
-// it reads any stored seat as "this browser was already seated here". The rule the two screens share:
-// ARRIVING here means a new seat, RELOADING the room page means the same seat.
+// The landing screen's script, loaded by index.html. It still sends nothing: both play buttons hand off
+// by URL, because a socket opened here to create_room and hung up would seat a ghost that holds its
+// seat and the room's grace window (F4). The socket that does the work belongs to room.js.
 
-import { clearAccount, forgetYou, readAccount, saveAccount, signIn } from "./ws.js";
+import { clearAccount, forgetYou, globalLeaderboard, readAccount, saveAccount, signIn } from "./ws.js";
 
 const $ = (id) => document.getElementById(id);
 const show = (message) => { $("error").textContent = message; $("error").hidden = !message; };
 
 // The notice ships VISIBLE in the markup and this line is the only thing that hides it, which is the
-// inversion that keeps the page truthful: if this line ran, the script was served, so the buttons
-// work and there is nothing to warn about. If /static is missing, or the page was opened from disk,
-// the script never runs and the reader is still told. A page that looks alive and does nothing is the
-// one wrong answer the roadmap names (#L307), and a warning that only appears when JavaScript works
-// would be exactly that.
+// inversion that keeps the page truthful: if this ran, the script was served. See index.html's header.
 $("offline").hidden = true;
 
-// display_name is min_length=1 on the wire, so asking once here beats prompting on both buttons.
-// 24 is that same payload's max_length.
+// --- the six code boxes ----------------------------------------------------------------
+const boxes = [...$("codeBoxes").querySelectorAll("input")];      // ROOM_CODE_LENGTH, in the markup
+const codeValue = () => boxes.map((box) => box.value).join("");
+
+boxes.forEach((box, index) => {
+  box.addEventListener("input", () => {
+    box.value = box.value.replace(/[^A-Za-z0-9]/g, "").slice(-1).toUpperCase();
+    if (box.value) boxes[index + 1]?.focus();
+  });
+  box.addEventListener("keydown", (event) => {
+    if (event.key === "Backspace" && !box.value) boxes[index - 1]?.focus();
+    if (event.key === "ArrowLeft") boxes[index - 1]?.focus();
+    if (event.key === "ArrowRight") boxes[index + 1]?.focus();
+    if (event.key === "Enter") $("join").click();
+  });
+  // A pasted code should fill the six boxes, not the one under the cursor.
+  box.addEventListener("paste", (event) => {
+    const text = (event.clipboardData.getData("text") || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (!text) return;
+    event.preventDefault();
+    boxes.forEach((target, at) => { target.value = (text[at] ?? "").slice(0, 1); });
+    boxes[Math.min(text.length, boxes.length - 1)].focus();
+  });
+});
+
+// --- going to a room --------------------------------------------------------------------
 const displayName = () => {
   const name = $("name").value.trim();
   if (!name) { show("Pick a name first — the server requires one."); $("name").focus(); return null; }
@@ -37,6 +45,8 @@ const displayName = () => {
   return name;
 };
 
+// A deliberate visit CLEARS the stored seat: sessionStorage outlives the game, and `new=1` carries no
+// code for room.js to compare, so without this the Create-room button would resume the OLD room.
 const go = (query) => { forgetYou(); location.href = `/room.html?${query}`; };
 
 $("create").onclick = () => { const name = displayName(); if (name) go(`new=1&name=${encodeURIComponent(name)}`); };
@@ -44,34 +54,92 @@ $("solo").onclick   = () => { const name = displayName(); if (name) go(`new=1&so
 
 $("join").onclick = () => {
   const name = displayName();
-  const code = $("code").value.trim().toUpperCase();
+  const code = codeValue();
   if (!name) return;
-  // This is a SHAPE check only, and deliberately looser than the server's: `JoinRoomPayload.code` is
-  // exactly ROOM_CODE_LENGTH (6), so anything else the player types is answered by `protocol.py` with
-  // BAD_MESSAGE before it ever reaches a room, and a code that does not exist answers `NO_ROOM` —
-  // both with the socket left open, so the field can simply be corrected and retried.
-  if (!/^[A-Z0-9]{4,8}$/.test(code)) { show("A room code is 4–8 letters or digits."); return; }
+  // The boxes pin the SHAPE; the server still decides existence (`NO_ROOM`, both with the socket open).
+  if (!/^[A-Z0-9]{6}$/.test(code)) { show("A room code is 6 letters or digits — fill all six boxes."); return; }
   go(`code=${code}&name=${encodeURIComponent(name)}`);
 };
 
-for (const id of ["code", "name"]) {
-  $(id).addEventListener("keydown", (event) => { if (event.key === "Enter") $("join").click(); });
+// --- the global leaderboard --------------------------------------------------------------
+let limit = 10;          // what the last fetch asked for; Load more grows it, the endpoint caps at 50
+
+function paintBoard(rows, requested) {
+  const body = $("leaderboardRows");
+  if (!rows.length) {                                      // an empty board is said, not filled in
+    body.replaceChildren(rowOf("No accounts yet — guests are never on the board."));
+    $("more").disabled = true;
+    return;
+  }
+  body.replaceChildren(...rows.map((row, index) => {
+    const tr = document.createElement("tr");
+    const rank = document.createElement("td");
+    rank.className = "rank";
+    rank.textContent = `${index + 1}.`;                    // the ordering IS the ranking (#L297)
+    const name = document.createElement("td");
+    name.textContent = row.username;
+    const points = document.createElement("td");
+    points.className = "tabular";
+    points.textContent = `${row.global_score} pts`;
+    tr.append(rank, name, points);
+    return tr;
+  }));
+  // Fewer than asked for is the server saying there is nobody else; 50 is its own cap.
+  $("more").disabled = rows.length < requested || requested >= 50;
 }
 
-// --- F6: our own accounts -------------------------------------------------------------
-// Two blocks, one visible at a time. Nothing here blocks the room buttons: a failed login is a banner,
-// and the player can still create a room as a guest.
+async function loadBoard(next) {
+  try {
+    const rows = await globalLeaderboard(next);
+    limit = next;
+    paintBoard(rows, next);
+  } catch (error) {
+    $("leaderboardRows").replaceChildren(rowOf(`Leaderboard unavailable: ${error.message}`));
+    $("more").disabled = true;
+  }
+}
 
+function rowOf(text) {
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = 3;
+  td.className = "muted";
+  td.textContent = text;
+  tr.append(td);
+  return tr;
+}
+
+$("more").onclick = () => loadBoard(Math.min(limit + 10, 50));
+loadBoard(limit);
+
+// --- back from a room that was not there -------------------------------------------------
+// The refusal is discovered by room.js, which is the page that holds the socket; it sends the player
+// home with the code they typed. Nothing here can check a code first: the only way to ask is to join,
+// and a join that SUCCEEDS seats this browser and leaves a ghost through the grace window.
+const params = new URLSearchParams(location.search);
+const missing = params.get("missing");
+
+if (missing) {
+  const code = missing.toUpperCase().slice(0, boxes.length);
+  boxes.forEach((box, at) => { box.value = (code[at] ?? "").slice(0, 1); });
+  $("name").value = params.get("name") ?? "";
+  show(`No room called ${code}. Check the code, or create a room of your own.`);
+  history.replaceState(null, "", location.pathname);    // a reload is a fresh page, not this message again
+}
+
+// --- F6's own accounts -------------------------------------------------------------------
 function paintIn(username) {
   $("signedOut").hidden = true;
   $("signedIn").hidden = false;
+  $("accountState").textContent = `signed in as ${username}`;
   $("whoami").textContent = `Signed in as ${username} — finished games are saved to the leaderboard.`;
-  $("name").value ||= username;              // the seat name is the account name unless typed over
+  $("name").value ||= username;                            // the seat name unless typed over
 }
 
 function paintOut() {
   $("signedIn").hidden = true;
   $("signedOut").hidden = false;
+  $("accountState").textContent = "not signed in";
 }
 
 async function authenticate(path, button) {
@@ -85,8 +153,9 @@ async function authenticate(path, button) {
     saveAccount(session);
     paintIn(session.username);
     show("");
+    loadBoard(limit);                                       // a new account is a row on the board
   } catch (error) {
-    show(error.message);                      // 401, 409 "That username is taken", or no server
+    show(error.message);                                    // 401, 409 "That username is taken", no server
   } finally {
     button.disabled = false;
   }
@@ -98,4 +167,7 @@ $("logout").onclick = () => { clearAccount(); paintOut(); show(""); };
 $("password").addEventListener("keydown", (event) => { if (event.key === "Enter") $("login").click(); });
 
 const stored = readAccount();
-stored ? paintIn(stored.username) : paintOut();
+if (stored) paintIn(stored.username); else paintOut();
+
+if (missing) boxes[Math.min(missing.length, boxes.length - 1)].focus();
+else boxes[0]?.focus();
