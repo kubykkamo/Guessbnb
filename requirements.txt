@@ -1,11 +1,7 @@
-# Runtime dependencies for src/models + src/repositories + src/api
+# Runtime dependencies for src/ — the API and the game, nothing else.
+# Test and CI tools are in requirements-dev.txt; tools/ (the scraper, gitignored) brings its own.
 pydantic>=2,<3
 aiosqlite>=0.20
-requests>=2.34.2
-boto3>=1.34
 fastapi>=0.115
-uvicorn[standard]>=0.30
-httpx>=0.27
-# PyJWT[crypto] a cachetools už teď, aby F6 (Auth0) nepřepisoval requirements.
-PyJWT[crypto]>=2.8
-cachetools>=5.3
+uvicorn>=0.30
+PyJWT>=2.8        # HS256 only; the [crypto] extra belonged to the provider this project dropped

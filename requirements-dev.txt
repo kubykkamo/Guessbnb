@@ -1,3 +1,7 @@
+# Everything the suite needs that the app does not.
+-r requirements.txt
+
 pytest
-pytest-asyncio
-websockets
+pytest-asyncio    # pytest.ini sets asyncio_mode=auto — without this plugin no async test runs at all
+websockets        # the `live` fixture drives a real uvicorn over a real socket
+httpx             # fastapi's TestClient

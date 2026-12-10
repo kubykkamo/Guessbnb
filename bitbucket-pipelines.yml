@@ -8,6 +8,6 @@ pipelines:
           - pip
         script:
           - apt-get update && apt-get install -y --no-install-recommends nodejs
-          - pip install -r requirements.txt pytest
+          - pip install -r requirements-dev.txt
           - pytest -q
           - for f in src/static/js/*.js; do node --check "$f" || exit 1; done
