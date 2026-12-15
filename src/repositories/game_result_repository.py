@@ -1,17 +1,10 @@
-"""The one writer of `game_result`, and the only place `users.global_score` ever goes up.
+"""The one writer of `game_result`, and the only place `users.global_score` goes up.
 
-One table, not the two #L218 names. The reasoning is on the roadmap's F5 card, in `D-025` and in
-schema.py where the DDL sits — short version: `docs/ERD.drawio` has three entities and neither
-`game_result` nor `game_result_player` is one of them, so the header row was never the assignment's,
-and everything it was buying is in the unique index instead.
+One table, not two; the argument is on the DDL in `schema.py`. Nothing here imports a Room, a Player
+or a WebSocket — the caller in `api/ws.py` turns standings into plain rows.
 
-Nothing here imports a Room, a Player or a WebSocket (#L24's rule, kept by taking plain rows). The
-caller in `api/ws.py` turns standings into rows; this file decides what a row costs.
-
-The statements: **three plus one per account** — the gate, one multi-row INSERT, and #L221's bump for
-each account — all under a single commit. A game of guests costs **zero**, which is what keeps F3's
-two-statement budget (#L204) intact until a token exists: `add_global_score` is per account because
-that is where the card puts it, and there are at most ten accounts in a room, once per game.
+Cost: one gate query, one multi-row INSERT, and one bump per account, under a single commit. An
+all-guest game costs zero statements.
 """
 
 import aiosqlite
@@ -22,17 +15,13 @@ _COLUMNS = "(?, ?, ?, ?, ?, ?, ?)"          # room_code, game_no, user_id, displ
 
 
 def _by_account(standings: list[dict]) -> dict[int, dict]:
-    """Standings, folded onto the account behind each seat — and this folding is load-bearing.
+    """Standings folded onto the account behind each seat. This folding is load-bearing.
 
-    Two seats in one room can hold the SAME account. That is not a hypothetical the schema invented:
-    one browser, two tabs, the same token on both joins gives two seats, and `_standings()` is a
-    list of seats, so it says that account twice over. `uq_game_result` would then write one row and
-    `INSERT OR IGNORE` would silently drop the other — while a naive per-seat bump counted both, and
-    `global_score` would no longer be the sum of the rows anyone can read back (#L223's exactness).
-
-    Folding first makes the two agree by construction: one row per account, whose `score` IS what the
-    bump adds. The first seat's `display_name` wins, because a name is decoration and the invariant is
-    not.
+    Two seats in one room can hold the same account — two tabs, one token. `_standings()` is a list of
+    seats, so it names that account twice: the unique index would write one row while a per-seat bump
+    counted both, and `global_score` would stop being the sum of the rows anyone can read back. Folding
+    first makes them agree by construction, one row per account, its score exactly the bump. The first
+    seat's `display_name` wins.
     """
     rows: dict[int, dict] = {}
     for row in standings:
@@ -50,32 +39,22 @@ def _by_account(standings: list[dict]) -> dict[int, dict]:
 async def record_game(conn: aiosqlite.Connection, *, room_code: str, game_no: int,
                       standings: list[dict], city: str | None = None,
                       rounds: int | None = None) -> int:
-    """Persist one finished game. Returns how many account rows were written — 0 for an all-guest game.
+    """Persist one finished game. Returns the number of account rows written, 0 for an all-guest game.
 
-    `standings` is what `Room._standings()` produced (`player_id`, `display_name`, `score`), with
-    `user_id` added by the caller. A row without one is a guest and is skipped: #L223's "a host without
-    `auth0_id` doesn't get persisted to the DB".
+    A standing without a `user_id` is a guest and is skipped. Three kinds of statement, in order:
 
-    The three kinds of statement, in order:
+      1. The gate. If `(room_code, game_no)` is already present, do nothing. This is the only thing
+         that makes the SCORE idempotent: `INSERT OR IGNORE` alone would insert nothing on a retry and
+         then bump `global_score` a second time.
+      2. One multi-row INSERT OR IGNORE, so ten accounts is one round trip. The `OR IGNORE` is a wall,
+         not the mechanism — `_by_account` has already folded.
+      3. One bump per account, `global_score = global_score + ?` in the database rather than
+         read-modify-write in Python.
 
-      1. **the gate.** If `(room_code, game_no)` is already in the table this game was written before,
-         and #L223's "repeated write of the same game changes nothing" means DO NOTHING. This is the
-         only thing that makes the SCORE idempotent — `INSERT OR IGNORE` alone would insert nothing on
-         a retry and then happily bump `global_score` a second time. It is also the cheap path: a retry
-         costs one statement and changes nothing.
-      2. **one multi-row INSERT OR IGNORE**, so ten accounts is one round trip rather than ten. The
-         `OR IGNORE` covers the same account in two seats arriving unfolded — `_by_account` folds it
-         first, so this is a wall and not the mechanism.
-      3. **#L221's bump**, once per account, `global_score = global_score + ?` in the database rather
-         than read-modify-write in Python.
+    One commit at the end, so no caller can observe rows without the score they stand for.
 
-    Then one commit, which is the point of doing all of it here: a caller cannot observe a game whose
-    rows exist without the score they stand for.
-
-    Raises rather than swallowing: `TypeError` for a score that is not an int (the exactness bullet),
-    and whatever the driver raises for a broken FK or a locked database. #L255's answer to a failed
-    write is that `game_finished` says `persisted: false` — the caller decides to say that, and it can
-    only do so if this one propagates.
+    Errors propagate: `TypeError` for a non-integer score, driver errors for a broken FK or a locked
+    database. The caller reports `persisted: false` and can only do that if this raises.
     """
     rows = list(_by_account(standings).values())
     if not rows:

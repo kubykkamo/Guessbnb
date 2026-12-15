@@ -1,26 +1,12 @@
 """The entry point: one process, one DB connection, one room registry, the client's static files.
 
-Run it as `uvicorn src.api.main:app` — see README.md for the rest. What this file owns is the shape of
-the running system, and two facts about that shape are load-bearing enough to belong here rather than
-only in a table in a doc:
+`--workers 1` is a ceiling, not a preference. `app.state.rooms`, `.actors` and `.seqs` are dicts in this
+process and a room lives only in RAM, so N workers are N registries behind one port: a player who
+created a room on one worker is told `NO_ROOM` by another, and retrying cannot help. The same fact makes
+`--reload` destructive — every save tears down every room and every deadline with it.
 
-**`--workers 1` is a ceiling, not a preference.** `app.state.rooms`, `.actors` and `.seqs` are ordinary
-dicts in this process, and a room lives in RAM (the decision at `models/__init__.py`'s "the game itself
-lives only in RAM", and the reason a restart is allowed to kill a game in progress). Start four workers
-and you get four independent registries behind one port: the player who created a room on worker 2 is
-told `NO_ROOM` by worker 3, and no amount of retrying fixes it. Scale is deliberately not this
-project's problem — the roadmap's answer is one container and `Bus` sitting in front of the registry so
-a future swap to a shared broker touches game logic nowhere.
-
-**Everything in `lifespan` is per-process, once.** One connection (aiosqlite, WAL), one bus, one
-supervisor sweeping every five seconds. `--reload` is not a development convenience here either: it
-tears this all down on every save, which cancels every deadline in every room mid-round (README says
-the same, because it is the first thing a newcomer does).
-
-Two endpoints are declared here on `app` rather than in `rest.py`, and `rest.py` argues at length for
-that file being where endpoints belong: `/healthz` is the readiness gate the `live` test fixture polls
-before it will talk to the server, and `/api/cities` is read before a room exists — neither has anything
-to do with auth or the game, and both must answer for a process that has not seen a single socket.
+`/healthz` and `/api/cities` are declared here rather than in `rest.py` because both must answer for a
+process that has not seen a single socket.
 """
 
 from contextlib import asynccontextmanager
@@ -73,21 +59,16 @@ app.include_router(rest.router)
 
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
-    """Liveness probe. Deliberately answers without touching the database: it says the process is up
-    and serving, which is the question the `live` fixture is asking when it polls this before it will
-    open a socket. A DB that is locked or empty still answers 200 — `/api/cities` returning `[]` is how
-    that condition is reported, not a failure of liveness."""
+    """Liveness probe. Does not touch the database: a locked or empty one is still a live process, and
+    this is what the `live` test fixture polls before opening a socket."""
     return {"status": "ok"}
 
 
 @app.get("/api/cities")
 async def get_cities(request: Request) -> dict[str, list[str]]:
-    """The cities the draw can actually supply, which is exactly the host's choices.
-
-    The lobby fills its dropdown from here rather than from a list typed into the client, because a
-    hardcoded copy is how a lobby ends up offering a city where `start_game` then answers
-    `NOT_ENOUGH_LISTINGS`. Empty means the database has no listings — a fresh clone that has not been
-    seeded (`python scripts/seed.py`, README).
+    """The cities the draw can supply, which is what the host is offered. A list hardcoded in the
+    client is how a lobby ends up offering a city where `start_game` then answers `NOT_ENOUGH_LISTINGS`.
+    An empty list means nothing was seeded.
     """
     cities = await listing_repository.list_cities(request.app.state.conn)
     return {"cities": cities}

@@ -1,18 +1,10 @@
-"""The actor: one room, one queue, one task. F3 step 2, the card's `src/game/room.py` (#L198).
+"""The actor: one room, one queue, one task, plus `RoomSupervisor`, which reaps orphaned rooms.
 
-Everything about *running* a room lives here; everything about *speaking* to a socket stays in
-api/ws.py. The actor therefore does not know how to build an event: `emit` is handed in by the
-side that does, which is what keeps #L24's rule intact after the move — game logic never sees a
-socket, and now never imports the file that does.
+Running a room is here; speaking to a socket is in `api/ws.py`. `emit` is injected so this module
+never imports the transport.
 
-Step 3 added the third member: one `call_at` handle, armed from the events a command produced.
-The timer has no authority — it is a producer of `DeadlineReached`, pushed into the same queue a
-guess arrives on, and `handle()` throws it away if the token is stale (#L171).
-
-F4 added the third thing that lives here: `RoomSupervisor` (#L75, promised in F0 and finally built).
-It belongs in this file because it is the thing that knows how to reach an actor and stop it, and
-because reaching an actor is the only room-management it does — it never reads game state to decide
-anything except who is still connected.
+The `call_at` handle has no authority: it is a producer of `DeadlineReached`, queued like any other
+command, and a stale round token makes `handle()` discard it.
 """
 
 import time
@@ -29,11 +21,9 @@ log = logging.getLogger("guessbnb.room")
 
 
 class SystemClock:
-    """Epoch-ms clock for real Rooms — the production twin of conftest.py's FakeClock.
-
-    Epoch milliseconds, deliberately not the monotonic seconds `loop.time()` speaks: `deadline_ms`
-    is a number the clients are shown, so it has to be a wall-clock time. Step 3's timer bridges
-    the two by scheduling from the REMAINING time, never from `deadline_ms` itself (Part 0b).
+    """Epoch milliseconds, not the monotonic seconds `loop.time()` speaks: `deadline_ms` is shown to
+    clients, so it must be wall-clock. The timer bridges the gap by scheduling from the remaining
+    time, never from `deadline_ms`.
     """
 
     def now(self) -> int:
@@ -41,7 +31,7 @@ class SystemClock:
 
 
 class RoomActor:
-    """Owns one room's queue, its one task (#L48) and its one deadline handle."""
+    """Owns one room's queue, its one task and its one deadline handle."""
 
     def __init__(self, room: Room, emit):
         self.room, self.emit = room, emit
@@ -61,8 +51,7 @@ class RoomActor:
 
 
     def submit(self, cmd) -> None:
-        """The only way in. Never call `room.handle()` from anywhere else — that is the whole
-        point of the actor, and the reason F2's endpoint writes were a debt."""
+        """The only way in. `room.handle()` is called by the actor's task and nowhere else."""
         self.queue.put_nowait(cmd)
 
     async def _drain(self) -> None:
@@ -84,15 +73,14 @@ class RoomActor:
                               getattr(self.room, "room_code", "<unnamed>"), type(cmd).__name__)
 
     def _sync_timer(self, events: list) -> None:
-        """Bring the deadline handle in step with what the room just did (step 3).
+        """Bring the deadline handle in step with the events a command just produced.
 
-        Events are the only signal — reading `room.phase` here would put the #L333 ban back in —
-        and one command can emit a chain (`StartGame` → `[GameStarted, RoundStarted]`), so the
-        scan runs backwards and the last event that speaks of a deadline wins.
+        The events are the signal; `room.phase` is never read here. One command can emit a chain, so
+        the scan runs backwards and the last event mentioning a deadline wins.
 
-        Anything that carries no deadline — `GuessAck`, `GuessCount`, `PlayerLeft`, `LobbyUpdated` —
-        leaves the live handle exactly where it is. Cancelling on those is how a round ends up
-        never closing at all: a guess is not the end of a round, and it is not the start of one.
+        An event with no deadline leaves the live handle alone. Cancelling on `GuessAck` or
+        `PlayerLeft` is how a round ends up never closing: a guess is neither the end of a round nor
+        the start of one.
         """
         loop = asyncio.get_running_loop()
 
@@ -123,35 +111,24 @@ class RoomActor:
 
 
 class RoomSupervisor:
-    """Reaps the rooms nobody is connected to any more — #L75, #L209, and #L166's unkept promise.
+    """Reaps rooms with no connected player. Teardown only: one fact per room, one timestamp, one
+    `stop()`. It takes the registries as plain dicts so it never holds the FastAPI app.
 
-    What it owns is teardown, and nothing else: it looks at one fact per room (`is anyone
-    connected?`), keeps one timestamp per orphaned room, and calls `stop()` on the actor. It does
-    not run rounds, does not touch a queue's contents and does not know a socket exists — the same
-    wall #L24 puts between game logic and the transport, kept by taking the registries as plain
-    dicts rather than taking `app`.
+    `ROOM_GRACE_SECONDS` is both this class's TTL and the window a disconnected player has to
+    `resume`; there is one window, not two.
 
-    **The grace period is this class's TTL, not a second timer.** #L209 names a "grace period" and
-    #L75 names "a TTL" in the same sentence about the same thing, and one room needs exactly one
-    window: the time it stays alive with no connected player IS the time its last player has to
-    `resume` back into it. Two numbers would be two answers to "how long do I have to reconnect",
-    and they would disagree. `ROOM_GRACE_SECONDS` is therefore both, and it is the only one.
-
-    A ghost seat is never dropped from a live room. #L214 asks for the round to evaluate "with a
-    ghost seat in the roster" — the absent player keeps their seat, keeps scoring 0 for the rounds
-    they miss, and appears in the results. Reaping happens to a ROOM, once nothing in it is
-    connected; that is also why an orphaned room is not reaped the instant it becomes orphaned.
+    Reaping is per room, never per absent player — a ghost seat stays in a live room and keeps
+    scoring 0.
     """
 
     def __init__(self, rooms: dict, actors: dict, seqs: dict, bus, *,
                  clock: SystemClock | None = None,
                  grace_ms: int = ROOM_GRACE_SECONDS * 1000,
                  every: float = ROOM_SWEEP_SECONDS):
-        """The four registries are handed in by reference, not looked up: main.py's lifespan owns
-        them (#L166), and a supervisor that reached for `app.state` would be game logic holding a
-        FastAPI app. `seqs` is here so a reaped room leaves nothing behind — it is the fourth dict
-        ws.py writes to, and half-cleaned teardown is how a code that comes back later starts at a
-        stale event number."""
+        """Registries are passed by reference, not looked up: `main.py`'s lifespan owns them. `seqs`
+        is included so a reaped room leaves nothing behind — a reused code must not resume at a stale
+        event number.
+        """
         self.rooms, self.actors, self.seqs, self.bus = rooms, actors, seqs, bus
         self.clock, self.grace_ms, self.every = clock or SystemClock(), grace_ms, every
         self.orphaned_since: dict[str, int] = {}
@@ -178,11 +155,9 @@ class RoomSupervisor:
     def sweep_once(self) -> list[str]:
         """One pass over the live actors; returns what it reaped.
 
-        Split out from `_sweep` so a test can advance a FakeClock and call this, instead of waiting
-        out a 90 s grace in real time. It walks the ACTORS and not the rooms because the actor is
-        what must be stopped: a room in `rooms` with no actor cannot hurt anyone, and today the two
-        are always added and dropped together (`create_room`, `reap`) — if that ever stops being
-        true, this is the loop to read.
+        Split from `_sweep` so a test can advance a FakeClock instead of waiting out a 90 s grace. It
+        walks the actors, not the rooms, because the actor is what must be stopped; the two are added
+        and dropped together.
         """
         reaped = []
         now = self.clock.now()
@@ -204,8 +179,7 @@ class RoomSupervisor:
         return reaped
 
     def is_orphaned(self, code: str) -> bool:
-        """No CONNECTED player. `connected`, not seats: a room whose whole roster left is empty for
-        every purpose this class has, and ws.py counts the same way at 4004 (#L351)."""
+        """No CONNECTED player — `connected`, not seats, the same count ws.py uses for 4004."""
         room = self.rooms.get(code)
         if room is None:
             return True
@@ -216,12 +190,10 @@ class RoomSupervisor:
     def reap(self, code: str) -> bool:
         """Stop the actor and drop the room from every registry. True if there was one to stop.
 
-        Called from two places that must agree (#L75 names both): the TTL above, and `close_room`
-        on the socket. No frame is sent — the case this exists for has no one left to receive one,
-        and `close_room` has already broadcast its own `room_closed` before it gets here. The bus is
-        emptied by seat rather than by room because `unregister` is the API the bus has, and it is
-        idempotent; a reaped room normally has no queues left in it at all, since a socket that
-        died unregisters itself in the endpoint's finally.
+        Called from the TTL sweep and from `close_room`, which must agree. Sends no frame: the case
+        this exists for has no recipient, and `close_room` has already broadcast its own
+        `room_closed`. The bus is emptied per seat because that is the bus's API and `unregister` is
+        idempotent.
         """
         self.orphaned_since.pop(code, None)
         actor = self.actors.pop(code, None)
@@ -236,10 +208,9 @@ class RoomSupervisor:
         return True
 
     def shutdown(self) -> None:
-        """Every room, now. F6 needs this — #L75: "F6 also needs it, because `SIGTERM` has to reach
-        every room" — and until F6 exists, main.py's lifespan `finally` calls it, which is what
-        stops a room task outliving the app. F6's part is the `room_closed` broadcast for each room
-        on the way out; that is deliberately not guessed at here."""
+        """Every room, now. `main.py`'s lifespan `finally` calls this so no room task outlives the
+        app. It sends nothing to the players still connected.
+        """
         self.stop()
         for code in list(self.actors):
             self.reap(code)

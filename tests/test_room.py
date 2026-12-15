@@ -1,23 +1,12 @@
-"""The actor itself: `src/game/room.py` — the card's file from F3 step 2, carrying step 3's timer.
+"""`src/game/room.py` — the actor: one queue, one task, one deadline handle per room.
 
-Not one of the files the cards mandate. Step 2 was a move whose net was F2's suite ("all 48 tests
-still green, not one changed"), and step 3's card asks for a REPL check with real 30-second
-timers and then says *"Use a monkeypatched small ROUND_SECONDS for the version you keep"*
-(trap 8). This file is that kept version, and it exists because F2's suite has a hole you can only
-see from underneath: those 48 tests prove a room still answers, not that the answerer is an actor
-with a queue, a task and one deadline handle — and a timer on an actor nobody pinned is a timer
-that can die silently.
+    fake room    no socket, no app — the actor's own contract, tested directly
+    real Room    FakeClock plus ROUND_SECONDS patched to ~1 s, so the deadline is exercised in real
+                 monotonic seconds without waiting thirty of them
+    `client`     "the endpoint really starts an actor" is only visible through app.state
 
-Three halves, and they need different fixtures for the same reason conftest.py says so:
-
-    fake room       no socket, no app — the actor's own contract, tested directly
-    real Room       conftest's FakeClock plus ROUND_SECONDS patched to ~1 s: the deadline is
-                    exercised in real monotonic seconds without ever waiting thirty of them
-    `client` fixture "the endpoint really starts an actor" is only visible through app.state
-
-The fake room is deliberately not `state.Room` — recording what it was asked, in order, is the
-whole test there. The deadline tests need the real one, because `deadline_ms` is computed inside
-`_open_round` and `_evaluate`, and faking it would only ever test the fake.
+The deadline tests need the real `Room`, because `deadline_ms` is computed inside `_open_round` and
+`_evaluate`.
 """
 import asyncio
 import time
@@ -45,18 +34,16 @@ class FakeRoom:
 
 
 async def _drain(seconds: float = 0.05) -> None:
-    """Give the actor the loop's attention so it empties its queue.
-
-    A sleep, not a counted number of loop turns: the actor parks on `await queue.get()`, so what
-    it needs is a slice of time, and 50 ms of it is orders of magnitude more than five dict
-    appends take. Nothing here is tuned against a timeout, so nothing here flakes.
+    """Give the actor the loop's attention so it empties its queue. A sleep rather than a count of loop
+    turns: the actor parks on `await queue.get()`, so what it needs is time, and nothing here is tuned
+    against a timeout.
     """
     await asyncio.sleep(seconds)
 
 
 async def test_actor_hands_over_every_command_in_order():
-    """One queue, one task, one command at a time (#L48). Reordering here is the race the actor
-    exists to prevent, so it is worth pinning even though it looks obvious."""
+    """One queue, one task, one command at a time. Reordering here is the race the actor exists to
+    prevent, so it is pinned even though it looks obvious."""
     room, emitted = FakeRoom(), []
     actor = RoomActor(room, lambda cmd, events: emitted.append((cmd, tuple(events))))
     actor.start()
@@ -101,9 +88,8 @@ async def test_stop_cancels_the_task():
 
 
 def test_systemclock_is_epoch_ms_not_monotonic():
-    """Part 0b's trap in one line: `room.deadline_ms` is epoch ms from clock.now(), while
-    `loop.call_at` wants monotonic seconds. If this clock ever starts returning the other unit,
-    step 3's rounds end in 1970 or in 2140."""
+    """`room.deadline_ms` is epoch ms from `clock.now()`, while `loop.call_at` wants monotonic seconds. If
+    this clock ever returns the other unit, every round ends in 1970 or in 2140."""
     assert abs(SystemClock().now() - int(time.time() * 1000)) < 2000
 
 
@@ -132,9 +118,8 @@ def count_of(log: list, kind) -> int:
 async def open_a_round(monkeypatch, room: Room, round_s: float, reveal_s: float, rounds: int = 3):
     """Patch the two numbers, start an actor, open round 1, hand back (actor, event log).
 
-    Patched on `src.game.state`, never on `src.config`: state.py:7 imported the values by name, so
-    the config module is already shadowed and patching there changes nothing. That is trap 8, and
-    it is the reason this file runs in seconds rather than the 30 + 8 the card's REPL check spent.
+    Patched on `src.game.state`, never on `src.config`: state.py imported the values by name, so the
+    config module is already shadowed there and patching it changes nothing.
     """
     monkeypatch.setattr(state, "ROUND_SECONDS", round_s)
     monkeypatch.setattr(state, "REVEAL_SECONDS", reveal_s)
@@ -154,9 +139,8 @@ async def open_a_round(monkeypatch, room: Room, round_s: float, reveal_s: float,
 
 
 async def test_a_round_closes_itself_once_and_the_reveal_follows(monkeypatch, clock):
-    """Step 3's Check, kept fast: nobody guesses, `round_ended` arrives exactly once, and
-    REVEALING closes itself afterwards (#L90) — the game advances with nobody at the keyboard,
-    which is the demo at #L203 in miniature."""
+    """Nobody guesses: `round_ended` arrives exactly once and REVEALING closes itself afterwards, so the
+    game advances with nobody at the keyboard."""
     room = a_room(clock, a_host())
     actor, log = await open_a_round(monkeypatch, room, round_s=1, reveal_s=1)
 
@@ -185,14 +169,14 @@ async def test_a_guess_that_does_not_close_the_round_leaves_the_deadline_armed(m
 
 
 async def test_the_stale_round_timer_does_not_skip_the_reveal(monkeypatch, clock):
-    """The window where the token does NOT save you. `round_token` is not bumped when a round
-    closes, so a round timer that survived into REVEALING carries a token `handle()` still accepts,
-    and `_deadline()` would answer it with `advance()` — a reveal skipped and a round swallowed.
+    """The window where the token does not save you. `round_token` is not bumped when a round closes, so
+    a round timer surviving into REVEALING carries a token `handle()` still accepts, and `_deadline()`
+    would answer it with `advance()` — a reveal skipped and a round swallowed.
 
-    Only one arrangement can tell cancel-and-replace apart from mere replace: closing the round
-    inside the last REVEAL seconds, so the old deadline falls due while still revealing. That is
-    why the guess lands at 0.6 s of a 1 s round with a 3 s reveal, and the sample at 1.3 s — past
-    the old deadline (1.0), nowhere near the reveal's (3.6)."""
+    Only one arrangement separates cancel-and-replace from mere replace: close the round inside the last
+    REVEAL seconds, so the old deadline falls due while still revealing. Hence the guess at 0.6 s of a
+    1 s round with a 3 s reveal, sampled at 1.3 s — past the old deadline (1.0), far from the reveal's
+    (3.6)."""
     room = a_room(clock, a_host())                 # one seat: the first guess closes the round
     actor, log = await open_a_round(monkeypatch, room, round_s=1, reveal_s=3)
 
@@ -224,8 +208,7 @@ async def test_stop_cancels_the_deadline(monkeypatch, clock):
 # --- the endpoint really starts one, and really stops it -----------------------------
 
 def test_create_room_creates_a_live_actor(client):
-    """Before step 2 this was `app.state.room_queues` + `room_tasks`. Both registries are gone,
-    which is what makes the actor the only way in. The identity assertion is the point: the actor
+    """The actor in `app.state` is the only way into a room. The identity assertion is the point: the actor
     must own THE room the registry holds, not a second Room built from the same code."""
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"t": "create_room", "seq": 0, "data": {"display_name": "host"}})

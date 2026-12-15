@@ -1,15 +1,12 @@
-"""`draw_listings` and the policy on top of it — one statement, listings drawn not photos,
-and a city that cannot host the game refusing by name. F3 steps 1 and 4.
+"""`draw_listings` and the policy on top of it: one statement, listings drawn rather than photos, and a
+city that cannot host the game refusing by name.
 
-An in-memory DB only. `data/` is gitignored (#L260), so no test may open the live file, and
-`db.connect(":memory:")` runs `schema.py` for free — which is also why the fixtures here use the
-real tables instead of a convenient subset.
+In-memory databases only — `data/` is gitignored — and `connect(":memory:")` runs `schema.py`, so the
+real tables are what these run against.
 
-The shape under test is the one #L204 demands: the random limit has to be applied to LISTINGS,
-before the join fans each one out into its photos. That is easy to write wrong and invisible when
-it is wrong, because a wrong version still returns rows — it just returns two rounds wearing one
-listing's pictures. Hence the listing with six photos, one photo and none: three listings, seven
-photo rows, and every interesting branch in one fixture.
+The random limit must apply to LISTINGS, before the join fans each one out into its photos. Written wrong
+it still returns rows, just two rounds wearing one listing's pictures, which is why the fixture has a
+listing with six photos, one with one and one with none.
 """
 
 import itertools
@@ -65,8 +62,8 @@ async def three_shaped_listings(conn) -> None:
 # --- the two properties the query exists to get right ------------------------------
 
 async def test_the_whole_draw_is_one_sql_statement(db):
-    """The budget for a whole game is two queries (#L204), and this is one of them. Any 'and now
-    fetch the photos' added later is the acceptance bullet dying, so it is counted here."""
+    """A game is budgeted two statements and the draw is one of them. An 'and now fetch the photos'
+    added later is what breaks that, so the count is asserted here."""
     await three_shaped_listings(db)
     counted = CountingConn(db)
 
@@ -76,7 +73,7 @@ async def test_the_whole_draw_is_one_sql_statement(db):
 
 
 async def test_the_limit_counts_listings_not_photos(db):
-    """The trap #L204 names. `JOIN photos ... LIMIT 3` returns three PHOTO rows, which here would
+    """`JOIN photos ... LIMIT 3` returns three PHOTO rows, which here would
     be listing A twice and listing B once — a five-round game that shows three flats."""
     await three_shaped_listings(db)
 
@@ -156,7 +153,7 @@ async def test_other_cities_are_never_drawn(db):
 
 
 async def test_no_listing_repeats_within_one_draw(db):
-    """#L204. With the whole game drawn at `start_game`, a repeat is a player seeing the same flat
+    """With the whole game drawn at `start_game`, a repeat is a player seeing the same flat
     in round 2 and knowing the price."""
     for _ in range(20):
         await add_listing(db, photos=["https://r2.test/p/0.jpg"])
@@ -180,15 +177,9 @@ async def test_the_draw_actually_randomises(db):
 
 
 async def test_asking_for_more_than_the_city_has_returns_what_exists(db):
-    """The contract `selection.py` is built on: this function reports the truth, and the caller
-    decides whether a small city may host the game. Raising here would move that decision into
-    the repository, and returning a padded list would give round 3 somebody else's flat.
-
-    Reachable in tests long before production: this very test seeds two Prague listings and then asks
-    for more than two, which is what a five-round game against a small city does. (It used to point at
-    conftest's `seed_listings` instead, a fixture with no callers and a table that did not match
-    `schema.py` — `id TEXT PRIMARY KEY`, a price stored as a string. Deleted rather than corrected,
-    because a fixture nobody uses cannot be wrong in a way anyone sees.)
+    """The contract `selection.py` is built on: this function reports the truth and the caller decides
+    whether a small city may host the game. Raising here would move that decision into the repository,
+    and a padded list would give round 3 somebody else's flat.
     """
     await add_listing(db)
     await add_listing(db)
@@ -200,7 +191,7 @@ async def test_asking_for_more_than_the_city_has_returns_what_exists(db):
 
 async def test_the_repository_returns_models_and_keeps_the_price(db):
     """`price` survives here on purpose: the repository is allowed to know the answer, and
-    `ListingPublic` is what strips it on the way out (step 0). If someone "helpfully" drops the
+    `ListingPublic` is what strips it on the way out. If someone "helpfully" drops the
     price at this layer, the game cannot be scored — so it is asserted, not assumed."""
     listing_id = await add_listing(db, price=7420.0, photos=["https://r2.test/m/1.jpg"])
 
@@ -214,11 +205,10 @@ async def test_the_repository_returns_models_and_keeps_the_price(db):
 # --- the policy on top of the query: selection.py (step 4) ---------------------------
 
 async def test_a_city_too_small_refuses_by_name(db):
-    """`draw_listings` reports the truth, `select_game_listings` decides (#L156). The NAME is the
-    thing under test: `ws.py` answers `error[NOT_ENOUGH_LISTINGS]` and keeps the socket open, and
-    it can only do that if the refusal is a class of its own. A bare `ValueError` — what this was
-    until step 4 — forces the caller into `except Exception`, which is the thing that would swallow
-    a genuine bug along with it."""
+    """`draw_listings` reports the truth, `select_game_listings` decides. The NAME of the exception is
+    what is under test: `ws.py` answers `error[NOT_ENOUGH_LISTINGS]` and keeps the socket open, which it
+    can only do if the refusal is a class of its own. A bare `ValueError` forces the caller into
+    `except Exception`, which would swallow a genuine bug along with it."""
     await add_listing(db)
     await add_listing(db)
 

@@ -1,4 +1,4 @@
-"""USERS table. F6 (D-027): accounts are ours, so a password hash is a column again."""
+"""USERS table. Accounts are local, so a password hash is a column."""
 
 from datetime import datetime
 

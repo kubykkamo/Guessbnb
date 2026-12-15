@@ -65,7 +65,7 @@ def test_correct_payload_is_decoded():
     ],
 )
 def test_room_code_must_be_exactly_six_characters(room_code, expected_error):
-    """join_room/data/code is pinned to ROOM_CODE_LENGTH at both ends (#L37), which is why
+    """join_room/data/code is pinned to ROOM_CODE_LENGTH at both ends, which is why
     max_length matters as much as min_length: a code pasted from a chat line arrives with
     a space on the end. Today that is a rejection. If ws.py starts stripping the frame
     before decoding, this test is the record that it did not - and that decision belongs

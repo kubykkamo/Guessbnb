@@ -1,22 +1,13 @@
-"""F2 acceptance, over a real wire. `tests/test_ws_lobby.py`, the fourth mandated file (#L189).
-
-Two fixtures, two jobs — read the header of conftest.py before adding a test here, because
-using `client` for a two-socket assertion does not fail, it HANGS until the deadline and then
-looks like a broken bus:
+"""Lobby and connection-level wire tests.
 
     client   in-process, one socket, may touch app.state
     live     subprocess uvicorn, many sockets, real fan-out
 
-The split of labour inside the file is by LAYER, not by author: a test arranges and acts, and
-`tests/wsclient.py` holds the asserts. That is why the arrange lines are plain and each act is a single
-`send` — the moment a test both drives the socket and interprets the frames, a failure cannot say
-whether the game is wrong or the reading of it is. The assert helpers are the ones that know what a
-correct lobby looks like, which is what lets them fail in two seconds naming what they saw rather than
-in an assertion about a dict.
+Read conftest.py's header before adding a test here: using `client` for a two-socket assertion does not
+fail, it hangs until the deadline and then looks like a broken bus.
 
-Which side of the split a check belongs on is decided by the fixture, and the two are not
-interchangeable: an in-process check can reach into `app.state` (so it can force a phase no command
-reaches) but cannot have two live sockets; a subprocess check has real fan-out but no such door.
+Tests arrange and act and `tests/wsclient.py` holds the asserts, so a failure can say whether the game is
+wrong or the reading of it is.
 """
 from contextlib import AsyncExitStack
 
@@ -32,13 +23,9 @@ from tests.wsclient import (assert_no_price_leak, connect, create_room, force_ph
 # --- the 4003 paradox, resolved by forcing the phase -------------------------------
 
 def test_joining_a_running_room_is_refused_with_4003(client):
-    """The guard that shipped before it was reachable, and how a test reaches it anyway.
-
-    In F2 no command could leave LOBBY, so nothing over a socket could ever hit 4003 — while
-    `start_game` (F3) closed the gap for real, this test still uses `force_phase` because it is the
-    one that proves the GUARD rather than the route to it: the guard is real code and the phase is a
-    field, so the test moves the field and the socket finds out what a running room says to a
-    latecomer. The route is proven too, elsewhere — the `live` tests reach this phase by playing.
+    """`force_phase` proves the guard rather than the route to it. The guard is real code and the phase is
+    a field, so the test moves the field and the socket learns what a running room says to a latecomer;
+    the `live` tests reach that same phase by playing.
     """
     # One socket at a time, sequentially. Two overlapping websocket_connect contexts on one
     # TestClient do not merely fail to talk to each other (that is devlog 2026-11-29-04) —
@@ -173,18 +160,14 @@ def test_set_settings_3x_seq_increases(client):
     assert seq2 == seq3 - 1
 
 
-    
 # --- the live half: sockets that are alive at the same moment ---------------------
 
 async def test_full_room_refuses_the_next_player_with_4004(live):
-    """Refusing someone is a CLOSE, not an error event: a WebSocket has no status codes, so the
-    only way to say "room full" and mean it is to accept the upgrade and hang up with a reason
-    (#L129, and step 5's "new idea"). Checked before seating anyone.
+    """Refusing someone is a close, not an error event: a WebSocket has no status codes, so saying "room
+    full" means accepting the upgrade and hanging up with a reason. Checked before seating anyone.
 
-    This one cannot be written against `client`, however tempting the one-line monkeypatch
-    looked: 4004 counts CONNECTED players (devlog `2026-11-30-01`), and every socket a TestClient
-    test closes leaves a `connected=False` ghost behind — so an in-process test can never fill a
-    room at all. Hence MAX_PLAYERS real sockets. A patch would not reach a subprocess either.
+    It cannot be written against `client`: MAX_PLAYERS counts connected players, and every socket a
+    TestClient test closes leaves a `connected=False` ghost, so an in-process test cannot fill a room.
     """
     async with AsyncExitStack() as seats:
         host = await seats.enter_async_context(connect(live))
@@ -200,9 +183,8 @@ async def test_full_room_refuses_the_next_player_with_4004(live):
 
 
 async def test_settings_from_the_host_reach_both_sockets_identically(live):
-    """Acceptance bullet 3. The equal `seq` is the real content of the test, not the city name:
-    one event, one number, two sockets. Two sockets reading 5 and 6 would mean the room emitted
-    twice — which is exactly what F4 counts as a duplicate (#L214).
+    """The equal `seq` is the real content of the test, not the city name: one event, one number, two
+    sockets. Two sockets reading 5 and 6 would mean the room emitted the event twice.
     """
     async with connect(live) as host, connect(live) as guest:
         code = await create_room(host, "host")
@@ -243,10 +225,9 @@ async def test_a_refusal_is_private_and_harmless(live):
 
 
 async def test_leave_room_announces_and_hangs_up(live):
-    """The tidy goodbye, as distinct from a vanished tab (tested above): the difference is who
-    ends up in the roster — `leave_room` drops out of the bus, a dead tab stays seated at
-    `connected=False` until F4's TTL reaps it (#L73). The roster half of that distinction is
-    invisible from outside the process, which is a fair argument for `client` tests existing.
+    """The tidy goodbye, as distinct from a vanished tab: the difference is who ends up in the roster.
+    `leave_room` drops out of the bus; a dead tab stays seated at `connected=False` until the grace window
+    reaps it.
     """
     async with connect(live) as host, connect(live) as guest:
         code = await create_room(host, "host")
@@ -262,10 +243,9 @@ async def test_leave_room_announces_and_hangs_up(live):
 
 
 async def test_a_newcomer_is_not_announced_to_itself(live):
-    """`broadcast(..., exclude=)` is what devlog `2026-11-29-03` deferred and step 5's bus change
-    paid for. Worth its own test because the failure is invisible in the others: a client told
-    about its own arrival renders a phantom seat next to itself, and every other test here reads
-    the events it expects and never notices the extra one.
+    """`broadcast(..., exclude=)` earns its keep here. The failure is invisible in the other tests: a
+    client told about its own arrival renders a phantom seat next to itself, and every other test reads
+    only the frames it expects.
     """
     async with connect(live) as host, connect(live) as guest:
         code = await create_room(host, "host")             # the creator is its own audience:

@@ -1,22 +1,14 @@
-"""The price wall (#L198, moved up from F4 because #L127's first price crosses a socket here).
+"""The price wall.
 
-`round_started.listing` is typed as a bare `dict` in `protocol.py`, which accepts anything, so a
-Pydantic schema cannot be the last line of defence: the field that carries the whole read model is
-a hole by declaration. This file is the schema.
+`round_started.listing` is typed as a bare `dict` in `protocol.py`, so a pydantic schema cannot be the
+last line of defence for the field that carries the whole read model.
 
-It does not hand-write payloads, because hand-written payloads test the shapes you remembered.
-One real game is driven through `Room.handle()` — settings, a three-round draw, guesses, a late
-guess, two deadlines, a departure — and every event the state machine actually produced goes
-through `_wire` and `encode()`. Anything a future field adds to an event is walked without this
-file being edited, which is the only way a leak test stays true.
+No payloads are hand-written: one real game is driven through `Room.handle()`, and every event it
+produced goes through `_wire` and `encode()`. A field added later is therefore walked without this file
+being edited, which is the only way a leak test stays true.
 
-Four things are asserted, in four tests: that every event mapped to a frame at all; that no
-price-bearing KEY survives; that the one dict-typed field carries exactly `ListingPublic`'s keys
-and nothing else; and that no answer or guess VALUE appears in any frame but its own `round_ended`
-— with a positive control, because a scan that finds nothing in the reveal either is not a scan.
-
-The canaries below are chosen so their digits cannot collide with an id, a timestamp or a URL:
-a substring search that reports a false positive gets "fixed" by loosening it, and then it is gone.
+Canary prices are chosen so their digits cannot collide with an id, a timestamp or a URL — a substring
+search that reports a false positive gets loosened until it finds nothing.
 """
 
 import json
@@ -84,14 +76,12 @@ async def one_game(room: Room) -> list:
 
 
 def outbound(app, room: Room, events: list) -> tuple[list, list]:
-    """((event name, payload, encoded frame) for every event that became a frame, and the events
-    that did not) — plus the two F2 frames built outside `_wire`, which is where trap 1 lived.
+    """((event name, payload, encoded frame) for every event that became a frame, and the events that did
+    not) — plus the two frames built outside `_wire`, where the first leak lived.
 
-    Unmapped events are RETURNED, not asserted here. `_wire`'s catch-all answers None and prints, so
-    a mapping that goes missing is both a silent disappearance and a dead socket (`encode(None)`
-    raises inside `write()` — step 4's actual failure). It belongs to the coverage test, which names
-    it; an assert in a helper called from a fixture turns one bug into five fixture ERRORS that
-    point at nothing, which is how the first draft of this file reported it.
+    Unmapped events are returned, not asserted here, because an assert in a fixture helper turns one bug
+    into five fixture errors pointing at nothing. `_wire`'s catch-all answers None and `encode(None)`
+    raises inside `write()`, so the coverage test is the one that names it.
     """
     wires, unmapped = [], []
     for event in events:
@@ -106,8 +96,7 @@ def outbound(app, room: Room, events: list) -> tuple[list, list]:
 async def game(client, game_room):
     """One booted app — for the real `_next_seq` counter — one room, one finished game's events.
 
-    The frames are built by each test rather than here on purpose: a fixture that raises reports one
-    bug as five errors, and five assertions that can each fail on their own is the whole point.
+    Frames are built by each test rather than here: a fixture that raises reports one bug as five errors.
     """
     return client.app, game_room, await one_game(game_room)
 
@@ -115,9 +104,8 @@ async def game(client, game_room):
 # --- 1. the claim that everything else rests on: every event became a frame -------------
 
 async def test_every_event_of_a_game_reaches_the_wire(game):
-    """Nothing below proves anything about an event `_wire` skipped, so coverage is asserted first.
-    This is the test that fails when a state event is renamed sideways and quietly stops being
-    delivered — and, secondarily, when one maps to None and would kill `write()` on the way out."""
+    """Nothing below proves anything about an event `_wire` skipped, so coverage comes first. This fails
+    when a state event is renamed sideways and quietly stops being delivered."""
     app, room, events = game
     sent, unmapped = outbound(app, room, events)
     kinds = {kind for (kind, _p, _e) in sent}
@@ -134,10 +122,9 @@ async def test_every_event_of_a_game_reaches_the_wire(game):
 # --- 2. keys: nothing price-shaped survives the redaction at any depth ------------------
 
 async def test_no_frame_carries_a_price_bearing_key(game):
-    """The walk is `wsclient`'s, the one F2 wrote for the snapshot, reused unchanged for the whole
-    game. `listing` is exempt at the TOP LEVEL of a `round_started` payload and nowhere else — it is
-    the sanctioned name for the public read model since step 0, and test 3 pins what may be inside
-    it. `draw` is not exempt anywhere: `room.draw` holds every priced listing in the game."""
+    """The key walk is `wsclient`'s, reused unchanged for the whole game. `listing` is exempt at the top
+    level of a `round_started` payload and nowhere else — test 3 pins what may be inside it. `draw` is
+    never exempt, because `room.draw` holds every priced listing in the game."""
     app, room, events = game
     sent, _unmapped = outbound(app, room, events)
 
@@ -149,11 +136,10 @@ async def test_no_frame_carries_a_price_bearing_key(game):
 # --- 3. the dict-typed hole: a whitelist, because a ban-list cannot describe a shape ----
 
 async def test_the_only_thing_that_leaves_about_a_listing_is_listingpublic(game):
-    """`protocol.py` types `listing` as `dict`, so "no price key" is a statement about this game's
-    fields. Asserting the key SET equals `ListingPublic`'s turns the one untyped field into a
-    contract: a field added to `Listing` cannot arrive here without also being added to
-    `ListingPublic`, which is the review this wall depends on. Renaming `price` to `cost`, `amount`
-    or `nightly_rate` trips it; so does dropping a coordinate."""
+    """`listing` is typed `dict`, so "no price key" only describes this game's fields. Asserting the key
+    SET equals `ListingPublic`'s turns the untyped field into a contract: a field added to `Listing`
+    cannot arrive here without also being added to `ListingPublic`. Renaming `price` to `cost` trips it,
+    and so does dropping a coordinate."""
     app, room, events = game
     sent, _unmapped = outbound(app, room, events)
     public_keys = set(ListingPublic.model_fields)
@@ -170,13 +156,12 @@ async def test_the_only_thing_that_leaves_about_a_listing_is_listingpublic(game)
 # --- 4. values: the answer and the guesses, where they may and may not appear ----------
 
 async def test_no_answer_and_no_guess_value_outside_its_own_reveal(game):
-    """Keys are half of it — a price can ride out under a name this walk has never heard of, which
-    is precisely what `nightly` does in the mutation check. So scan the ENCODED frame for the numbers
-    themselves: every round's price and both guesses, refused everywhere except the `round_ended`
-    that reveals them.
+    """Keys are half of it: a price can ride out under a name the key walk has never heard of. So scan
+    the encoded frame for the numbers themselves — every round's price and both guesses — refused
+    everywhere except the `round_ended` that reveals them.
 
-    Round 2's `round_started` is the interesting frame here: it follows a reveal, so a room that
-    echoed the listing it had just scored would still look clean in a one-round test.
+    Round 2's `round_started` is the interesting frame: it follows a reveal, so a room that echoed the
+    listing it had just scored would still look clean in a one-round test.
     """
     app, room, events = game
     sent, _unmapped = outbound(app, room, events)

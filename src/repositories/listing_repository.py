@@ -1,16 +1,7 @@
-"""Reads over the listings table — the two the game actually makes, and nothing else.
+"""Reads over the listings table — the two the game makes.
 
-This used to be CRUD: `create_listing`, `get_listing`, `list_listings`, `update_listing`,
-`delete_listing`. All five were written for the ETL script, which filled the table from the outside
-and deliberately bypassed the repository. When that script stopped being part of this repository every
-caller went with it, and what was left was ~75 lines whose only user was each other — `get_listing`
-was reachable from `create_listing` and `update_listing` alone, which is how dead code in a CRUD set
-stays green forever: it tests itself.
-
-So the rule this file now keeps is that a function exists because something in `src/` calls it.
-Writing the table is the seed script's job (`scripts/seed.py`), which is a different reader with
-different needs, and the schema is `repositories/schema.py`. If a real write path ever arrives it can
-come back with a caller to justify it.
+A function lives here because something in `src/` calls it. Writing the table is `scripts/seed.py`'s
+job, and the schema is `repositories/schema.py`.
 """
 
 import aiosqlite
@@ -19,8 +10,9 @@ from src.models import Listing, Photo
 
 
 async def list_cities(conn: aiosqlite.Connection) -> list[str]:
-    """Cities in which we have imported listings. Backs `GET /api/cities`, which is what the lobby's
-    dropdown reads — so a city the host can pick is by construction a city the draw can supply."""
+    """Cities that have listings. Backs `GET /api/cities`, so a city the host can pick is by
+    construction a city the draw can supply.
+    """
     cursor = await conn.execute("SELECT DISTINCT city FROM listings ORDER BY city")
     rows = await cursor.fetchall()
     return [row["city"] for row in rows]

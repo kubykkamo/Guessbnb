@@ -1,24 +1,8 @@
-"""F4 — chaos resilience, as reduced on 2026-11-29 (#L206-214).
+"""Disconnects, cleanup and rejoin.
 
-Four claims, each on the lowest level that can actually show it:
-
-1. **A departure does not freeze the round** (#L213, and the docx's one connection sentence — about
-   the OTHER players not freezing). Two sockets, one vanishes, the round closes on the guess of the
-   one who stayed, with the absent player still in the roster and still in the results (#L214's
-   "ghost seat in the roster"). Needs `live`: the only fixture with two real sockets. A second
-   `TestClient` context does not merely ignore the first, it tears it down (conftest, the two worlds).
-2. **`resume` answers with the phase, round number and round token the player is actually in**
-   (#L214). Also `live` — a reconnect is a second socket by definition.
-3. **A room nobody is connected to stops existing, after a grace window** (#L75, #L209). Needs
-   neither: a 90 s grace cannot be waited out in a suite, so the supervisor gets a `FakeClock` and a
-   `sweep_once()` to call, which is exactly why that method is split out from its own loop.
-4. **A seat that comes back is waited for again** — `state.py` alone, no transport in sight.
-
-What is deliberately NOT here: no replay buffer (cut, #L289), no host transfer (cut), no soak and no
-RSS number (cut — nothing in either requirements file can read another process's memory). `resume`
-answers with a snapshot plus the ONE frame that describes the phase it found, never with the range of
-frames the player missed — `last_seq` is accepted by `protocol.py` and read by nobody, which is the
-reduced scope rather than an omission.
+A departure must not freeze the round, and a rejoin must land in the round that is actually running.
+Both need `live`, the only fixture with two real sockets. The grace window is tested through `FakeClock`
+and `sweep_once`, because 90 s cannot be waited out in a suite.
 """
 
 import asyncio
@@ -36,10 +20,9 @@ from tests.wsclient import join_room, recv, recv_closed, send
 
 
 async def drain(ws, seconds: float = 1.0) -> list[dict]:
-    """Everything that arrives within `seconds`, in arrival order — for when the question is what a
-    socket does NOT get. `wsclient.recv_nothing` asserts total silence, which is the wrong shape here:
-    the peers of a returning player SHOULD hear `player_reconnected`, they just must not hear a second
-    `round_started` that was addressed to somebody else.
+    """Everything that arrives within `seconds`, in arrival order, for when the question is what a
+    socket does NOT receive. `recv_nothing` asserts total silence, which is the wrong shape here: a peer
+    should hear `player_reconnected`, just not a second `round_started` meant for somebody else.
     """
     got, end = [], time.monotonic() + seconds
     while True:
@@ -58,14 +41,9 @@ GRACE = 90_000      # ms. Written out rather than imported from config so these 
 # --- 4. the seat, at state level ---------------------------------------------------------
 
 async def test_a_seat_that_comes_back_is_waited_for_again(room_with_two_players):
-    """`PeerLeft` took Franta out of `_waiting()`, which is the whole reason a round can close while
-    somebody's browser is dead. `PeerReconnected` has to put him back in it: a player who returns
-    mid-round must be able to guess in that round, which is the point of resuming at all.
-
-    Silence is asserted twice, for the two ways a resume arrives that is not a change — the seat
-    never left, and there is no such seat. Both answer with nothing, because the alternative is a
-    `player_reconnected` for a player who was already sitting there, and a reload that races its own
-    old socket would then render the same seat twice.
+    """A returning player must be back in `_waiting()` or they cannot guess in the round they came back
+    to. The two resumes that change nothing — seat never left, no such seat — answer with silence, since
+    a `player_reconnected` for a seated player would render that seat twice.
     """
     room = room_with_two_players
 
@@ -95,9 +73,8 @@ def make_room(connected: bool, clock: FakeClock) -> Room:
 def make_supervisor(room, clock, *, grace_ms: int = GRACE):
     """The four registries as plain dicts plus a real bus, handed over exactly as main.py hands them.
 
-    A `StubActor` and not a real `RoomActor`, because the supervisor's whole job is to reach an actor
-    and stop it: no queue, task or timer is needed, and the fact that it works without touching those
-    three is worth more here than a fixture that provides them.
+    A `StubActor` rather than a real `RoomActor`: the supervisor only has to reach an actor and stop it,
+    and showing that it needs no queue, task or timer is the point.
     """
     rooms, actors = {room.room_code: room}, {}
     seqs, bus = {room.room_code: 7}, InProcessBus()
@@ -124,13 +101,9 @@ def test_a_room_somebody_is_still_in_is_never_reaped():
 
 
 def test_an_orphaned_room_gets_its_grace_and_then_goes():
-    """The window IS the deadline to reconnect — #L209's "grace period" and #L75's "TTL" are one
-    thing, and one room needs one answer to "how long do I have". At 89 s the room is still there for
-    the player mid-reload; at 91 s it is gone.
-
-    Both halves come from the same supervisor because the bug worth catching is the window being
-    absent (a reload kills your own room) and the one after it is the window being forever (an
-    abandoned room resident until the process dies).
+    """The grace window is the reconnect deadline: at 89 s the room is still there for a player
+    mid-reload, at 91 s it is gone. Both bounds matter — no window means a reload kills your own room,
+    an endless window means an abandoned room lives until the process dies.
     """
     clock = FakeClock()
     supervisor, rooms, actors, seqs, bus, actor = make_supervisor(make_room(False, clock), clock)
@@ -174,9 +147,8 @@ def test_a_player_who_gets_back_cancels_the_window():
 
 
 def test_reap_runs_once_and_close_room_shares_it():
-    """#L75 says the supervisor kills actors "after a TTL **and on close_room**", so `close_room`
-    calls this same method and the two routes cannot drift apart. Idempotent because they can also
-    race: a host closing a room while the sweep is mid-pass must not raise in either of them."""
+    """`close_room` calls this same method, so the two teardown routes cannot drift apart. It is also
+    idempotent, because they can race: a host closing a room mid-sweep must not raise in either."""
     clock = FakeClock()
     supervisor, rooms, actors, _seqs, _bus, actor = make_supervisor(make_room(True, clock), clock)
 
@@ -187,11 +159,9 @@ def test_reap_runs_once_and_close_room_shares_it():
 
 
 async def test_shutdown_takes_every_room_and_the_sweep_with_it():
-    """F6's SIGTERM needs this (#L75); main.py's lifespan `finally` is what calls it today. What is
-    checked beyond `reap` is that the LOOP stops too — a supervisor whose task outlives the app wakes
-    every five seconds to find nothing, which in a test session is a task cancelled at teardown and
-    a warning nobody reads. Hence `start()` first: asserting `task is None` on a supervisor that was
-    never started would prove nothing.
+    """Beyond `reap`, that the sweep loop stops too: a supervisor task outliving the app wakes every
+    five seconds to find nothing. Hence `start()` first — `task is None` on a supervisor that was never
+    started would prove nothing.
     """
     clock = FakeClock()
     supervisor, _rooms, actors, _seqs, _bus, actor = make_supervisor(make_room(True, clock), clock)
@@ -219,18 +189,12 @@ async def open_room(ws, tap: Tap) -> tuple[str, str]:
 
 
 async def test_a_round_closes_around_a_seat_that_vanished(live):
-    """The sentence the whole phase is measured against (#L299): the system notices a player is gone
-    and does not let the game freeze for the others.
+    """Two players, one round. The second socket closes without `leave_room` — a dead tab, not a
+    goodbye — so the host's single guess has to close the round: `_waiting()` counts the connected only,
+    and `_evaluate` runs inline instead of idling for a timer that would have come anyway.
 
-    Two players, one round. The second socket closes without `leave_room` — a dead tab, not a
-    goodbye — and the host's single guess then has to close the round on its own, because `_waiting()`
-    counts the connected only: the instant the guess lands nobody is outstanding, so `_evaluate` runs
-    inline instead of idling thirty seconds for a timer that would have come anyway.
-
-    The ghost is asserted IN the results and IN the standings — #L214's "round evaluates with a ghost
-    seat in the roster". It scored 0 and guessed nothing and it still appears: a results list that
-    quietly stopped listing the absent player would move the standings nobody agreed it could move.
-    `guess_count` says the same thing as a number: with one seat gone, `of` is 1 and not 2 (Q-011b).
+    The ghost stays in the results and in the standings, scoring 0. A results list that quietly stopped
+    listing the absent player would move standings nobody agreed it could move.
     """
     async with ws_connect(live) as host_ws, ws_connect(live) as gone_ws:
         host, ghost = Tap(host_ws), Tap(gone_ws)
@@ -264,17 +228,11 @@ async def test_a_round_closes_around_a_seat_that_vanished(live):
 
 
 async def test_resume_answers_with_the_round_the_player_is_actually_in(live):
-    """#L214, word for word: `resume` returns the phase, the round number and the round token the
-    player is REALLY in. A solo seat, so the only seat in the room is the one coming back.
+    """The round token is the assertion with teeth. A client could have guessed the phase; it cannot
+    guess the token, and without it every guess comes back `STALE_ROUND`. So the test does not stop at
+    reading the token out — it submits a guess carrying it and requires a `guess_ack`.
 
-    The round token is the assertion with teeth. `phase` a client could have guessed; the token it
-    cannot, and a returning player who does not have it cannot guess in their own round — every
-    guess would come back `STALE_ROUND` (#L7). So this test does not stop at reading the token out:
-    it sends a guess carrying the token from the snapshot and requires a `guess_ack`, which is the
-    demo's actual end state (reconnect, and play on).
-
-    The reconnect is a NEW socket after the old one closed, which is the sequence `TestClient`
-    supports (sequentially) but cannot observe; `live` is what lets the old socket really die.
+    The reconnect is a new socket after the old one closed, which only `live` can observe.
     """
     async with ws_connect(live) as first:
         tap = Tap(first)
@@ -317,10 +275,9 @@ async def test_resume_answers_with_the_round_the_player_is_actually_in(live):
 
 
 async def test_resume_for_a_seat_that_is_not_there_names_the_seat(live):
-    """The common failure is not an attacker, it is a week-old sessionStorage entry pointing at a
-    room the supervisor reaped long ago. The frame must answer and stay open — every refusal in this
-    protocol is an event with the socket left alive — and it must say which half is missing. "No such
-    room" would be a lie: the code is remembered client-side and was never looked up."""
+    """The usual cause is a stale sessionStorage entry for a room the supervisor reaped, not an
+    attacker. The refusal answers and leaves the socket open, and names the seat rather than saying "no
+    such room", which would be a lie — the code was never looked up."""
     async with ws_connect(live) as ws:
         tap = Tap(ws)
         await send(ws, "resume", player_id="00000000-0000-4000-8000-000000000000")
@@ -337,17 +294,12 @@ async def test_resume_for_a_seat_that_is_not_there_names_the_seat(live):
 # --- 5. the frame that puts the player back INSIDE the round -----------------------------
 
 async def test_a_resumed_player_is_handed_the_round_they_came_back_to(live):
-    """#L213's demo, end to end: "they reconnect with the `player_id` the client kept, and `resume`
-    answers with a snapshot of the round in progress". The snapshot (#L214) can say the round is number
-    1 and which token it wants back; it cannot say WHICH FLAT is being priced, and a player who knows
-    all that and cannot see the listing is a spectator for the rest of the round.
+    """A snapshot can name the round and its token but not the listing being priced, so `resume` is
+    followed by the frame describing the phase found: after `room_joined`, same round, same deadline,
+    same name and photos, still redacted.
 
-    So `resume` is followed on the same socket by the frame that describes the phase it found, and three
-    things are asserted about it: that it arrives, that it is the same round with the same content, and
-    that it is still redacted — `ListingPublic`'s own field set, with `price` unable to come back inside
-    a key whose keys are pinned. That last half is the reason the re-send goes through `_wire` instead of
-    assembling a payload here: two places that turn a `Listing` into a public listing is two places to
-    get wrong (#L127).
+    The re-send goes through `_wire` rather than assembling a payload here, because two places that turn
+    a `Listing` into a public listing are two places to get wrong.
     """
     async with ws_connect(live) as first:
         tap = Tap(first)
@@ -383,12 +335,9 @@ async def test_a_resumed_player_is_handed_the_round_they_came_back_to(live):
 
 
 async def test_the_replayed_frame_is_addressed_to_the_returner_only(live):
-    """The re-send is private, and `publish` is not involved in building it — which is precisely how a
-    bug like this gets made. Broadcasting it would repaint every other player's screen, reset their
-    photo and their countdown, and hand the listing out again as though the round had restarted.
-
-    So the peer must hear the rejoin (`player_reconnected`, `lobby_updated`) and must not hear a second
-    `round_started`. This is why `drain` exists rather than `recv_nothing`.
+    """The re-send is private: broadcasting it would repaint every other screen and hand the listing out
+    again as though the round had restarted. The peer must hear `player_reconnected` and no second
+    `round_started`, which is why `drain` is used where `recv_nothing` would assert total silence.
     """
     async with ws_connect(live) as host_ws, ws_connect(live) as gone_ws:
         host = Tap(host_ws)
@@ -413,10 +362,9 @@ async def test_the_replayed_frame_is_addressed_to_the_returner_only(live):
 
 
 async def test_a_player_who_returns_to_a_finished_game_sees_the_results(live):
-    """A finished room is not reaped the moment it ends, so `resume` can land in `GAME_OVER`, and a
-    client parked in the lobby of a game that already finished is worse than no rejoin at all.
-    `game_finished` is rebuilt from the same standings the last `_advance` handed out, so the returning
-    player sees the table they earned — and `persisted=False` still says the write does not exist (F6).
+    """A finished room is not reaped the moment it ends, so `resume` can land in `GAME_OVER`. The
+    rebuilt `game_finished` comes from the standings the last `_advance` handed out, and `persisted=False`
+    still states that no write exists.
     """
     async with ws_connect(live) as first:
         tap = Tap(first)
@@ -443,25 +391,13 @@ async def test_a_player_who_returns_to_a_finished_game_sees_the_results(live):
 
 
 async def test_a_host_who_leaves_cannot_start_the_game(live):
-    """#L223's hostless rule, on the wire. This is the end-to-end half of `test_state.py:424`'s pair.
+    """The wire's half of the hostless rule. The state-level test passes `deliberate=True` by hand, so it
+    stayed green the whole time the `leave_room` arm was omitting it.
 
-    `state.py` strips the crown only when `PeerLeft` arrives saying the departure was deliberate, and
-    the one thing that says so is the `leave_room` arm of the endpoint. The state-level test passes
-    that flag by hand, so it stayed green the whole time the wire was dropping it — which is the
-    lesson #L223's own card already wrote down about `RestartGame` being unit-tested for three phases
-    it could not reach (`protocol.py` still admits it): a unit test that constructs the flag proves
-    the switch works and nothing about whether anyone ever presses it.
-
-    `resume` is the only way to observe this. A player who has left holds no socket and so cannot act,
-    which makes the crown invisible — until F4 gave that exact seat a way back. So the assertion is
-    made from the leaving player's OWN seat, reattached on a fresh socket: press leave, come back, and
-    the room must no longer take orders from you.
-
-    It stays in LOBBY on purpose. `set_settings` is host-only and asks nothing of the database, so
-    unlike the F3 tests above this one runs at full strength on a fresh clone with an empty `data/`.
-    A second player stays connected throughout, because "hostless" and "nobody left" are different
-    claims and this is only the first one — a room whose last player dropped would be reaped and would
-    answer `NOT_SEATED`, which this test must not be able to pass by accident.
+    `resume` is the only way to observe the outcome — a player who left holds no socket and cannot act —
+    so the assertion comes from that same seat on a fresh socket. It stays in LOBBY because `set_settings`
+    is host-only and needs no listings, and a second player stays connected because a room whose last
+    player dropped is reaped and would answer `NOT_SEATED` instead.
     """
     async with ws_connect(live) as stay_ws:
         async with ws_connect(live) as host_ws:

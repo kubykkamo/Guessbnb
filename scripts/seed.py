@@ -1,37 +1,17 @@
 #!/usr/bin/env python
-"""Put listings in the database so a fresh clone can actually play.
+"""Put listings in the database so a fresh clone can play.
 
-A cloned repository has no `data/` directory — it is gitignored — and the app's own bootstrap creates
-an EMPTY database: `db.connect()` makes the folder, runs the schema and returns a connection to a file
-with no rows in it. Everything then starts fine, which is the problem. `/api/cities` answers `[]`, the
-lobby's dropdown falls back to its one hardcoded option, and `start_game` refuses with
-`NOT_ENOUGH_LISTINGS`. The test suite notices in only one way, by skipping: a clean clone gives
-`131 passed, 8 skipped` where a seeded one gives `141 passed`.
-
-    python scripts/seed.py                     # into data/guessbnb.db, 12 listings per city
-    python scripts/seed.py --per-city 40       # a bigger pool, if you want 10-round games everywhere
+    python scripts/seed.py                     # 12 per city, into data/guessbnb.db
+    python scripts/seed.py --per-city 40       # a bigger pool for 10-round games
     python scripts/seed.py --db elsewhere.db   # any file; the parent folder is created
-    python scripts/seed.py --wipe-demo         # remove just these rows again
+    python scripts/seed.py --wipe-demo         # remove just these rows
 
-**What this is not.** It is not the dataset. The 2,000 real listings and 12,777 photos in the
-development database came from an ETL script that scraped Airbnb and uploaded the pictures to an R2
-bucket; that script lives outside this repository, and its output is not committed here. So these rows
-are **synthetic**: real cities, real neighbourhoods, plausible prices, invented ids — enough to drive a
-real game end to end, and no use as data. `photos.image_url` points at four hand-drawn SVGs under
-`/static/demo/` rather than at the R2 bucket on purpose, for two reasons: the bucket is not part of the
-repository, and a demo should not depend on somebody's third-party storage being reachable from the
-school network. Three pictures a round is enough to exercise the gallery — the arrows, the counter, the
-swipe, and the preload of the next image.
+A cloned repository has no `data/` and the app creates an empty database, so everything starts and
+nothing can be played: `/api/cities` is `[]` and `start_game` answers `NOT_ENOUGH_LISTINGS`.
 
-**Every price is inside `PRICE_BAND`.** That is the one property the seed genuinely has to have: the
-draw filters on it (`listing_repository.draw_listings`), so a row outside the band is invisible to the
-game and a city can look populated while still answering `NOT_ENOUGH_LISTINGS`. Hence importing the
-band rather than retyping numbers — the same reason `play_demo.py` imports the round bounds.
-
-Default 12 per city because `ROUNDS_RANGE` goes to 10 and the draw is without replacement: a city with
-6 listings cannot host a 10-round game, and "London is too small for that" mid-demo is a bad way to
-find out. Six of the twelve are hand-written per city and the rest are those rows again at different
-prices and ids, which is enough variety for a scoreboard and honest about being filler.
+The rows are synthetic — real cities and neighbourhoods, invented listings — and their photos are the
+four SVGs under `/static/demo/`, so a demo needs no network and no third-party bucket. Twelve per city
+is the floor for a 10-round game, because the draw is without replacement.
 """
 
 import argparse

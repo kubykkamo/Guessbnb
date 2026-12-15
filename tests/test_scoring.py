@@ -55,7 +55,7 @@ def deviation(guess, real):
 
 
 def test_points_always_land_between_0_and_100():
-    """#L184 - points are always in 0-100."""
+    """Points are always in 0-100."""
     for real in REALS:
         for guess in guesses_for(real):
             got = points(guess, real)
@@ -64,7 +64,7 @@ def test_points_always_land_between_0_and_100():
 
 
 def test_points_never_grow_as_deviation_grows():
-    """#L184 - decrease as deviation increases. Non-increasing rather than strictly:
+    """Points never grow as deviation grows. Non-increasing rather than strictly:
     round() makes neighbours equal, e.g. on real 1000 both 1000 and 1001 give 100.
     """
     for real in REALS:
@@ -79,7 +79,7 @@ def test_points_never_grow_as_deviation_grows():
 
 
 def test_overvaluing_costs_the_same_as_undervaluing():
-    """#L150 - symmetry is intentional, overvaluing by 30 % costs the same as
+    """Symmetry is intentional: overvaluing by 30 % costs the same as
     undervaluing by 30 %. Only asked where the mirrored guess is still a price.
     """
     for real in REALS:
@@ -91,10 +91,10 @@ def test_overvaluing_costs_the_same_as_undervaluing():
 
 
 def test_a_guess_over_three_times_the_price_scores_nothing():
-    """#L139 promises the formula is "never zero, so even a bad guess can be ranked".
-    It is not: exp underflows at a deviation of ~2.303, which is a ratio of ~3.30, the
-    same multiple all along the band - so every wild high guess scores the same 0 as
-    not playing at all (#L151) and cannot be ranked against another.
+    """The formula is often described as "never zero, so even a bad guess can be ranked".
+    It is not: exp underflows at a deviation of ~2.303, a ratio of ~3.30, the same multiple
+    all along the band — so every wild high guess scores the same 0 as not playing at all
+    and cannot be ranked against another.
     """
     assert points(3303, 1000) == 1
     assert points(3304, 1000) == 0
@@ -105,7 +105,7 @@ def test_a_guess_over_three_times_the_price_scores_nothing():
 def test_a_far_off_low_guess_still_banks_ten():
     """The other half of the same asymmetry: deviation from below cannot pass 1, because
     a price has a floor at 1 CZK, so guessing the minimum is worth exactly 10 points on
-    any listing - which is the guess the roadmap's own argument (#L136) wanted dead.
+    any listing — the guess a better formula was chosen to make worthless.
     """
     for real in REALS:
         assert points(1, real) == 10, f"points(1, {real})"
@@ -113,7 +113,7 @@ def test_a_far_off_low_guess_still_banks_ten():
 
 
 def test_zero_real_price_is_guarded_by_the_schema_not_by_scoring():
-    """P-012 / Q-006 - nothing in scoring() guards the denominator. CHECK (price > 0)
+    """Nothing in scoring() guards the denominator. CHECK (price > 0)
     in schema.py is what keeps 0 out of the column. Pinned so that the day a guard is
     added here, this test is the thing that says so out loud.
     """

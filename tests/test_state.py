@@ -10,10 +10,9 @@ _ids = itertools.count(1)
 def drawn_listing(price, city="Brno", photos=2):
     """One flat the way `start_game` now takes it: `(Listing, [Photo])`.
 
-    F1 built `Listing(id, city, price)` by hand and that was enough to score a round. It is not
-    enough to *show* one — `round_started` carries a whole listing plus its gallery (#L118) — so the
-    room holds the real model and the tests build a whole one. Everything but the price below is
-    filler, and filler worth having: it is what proves the pair arrives intact on both sides.
+    A `Listing(id, city, price)` is enough to score a round but not to show one — `round_started` carries
+    a whole listing plus its gallery — so the tests build a whole one. Everything but the price below is
+    filler, and filler that proves the pair arrives intact on both sides.
     """
     n = next(_ids)
     listing = Listing(id=n, external_id=f"test-{n}", city=city, country="Czechia",
@@ -182,16 +181,14 @@ async def test_full_game_reaches_game_over(room_with_two_players):
         (s["score"] for s in events[-1].standings), reverse=True)   # ranked
 
 async def test_stale_deadline_is_discarded(room_with_two_players):
-    """#L65: a timer carrying an old round's token is discarded, not answered.
+    """A timer carrying an old round's token is discarded, not answered.
 
-    The scenario is real rather than contrived — `_sync_timer` cancels the handle, but a
-    `DeadlineReached` already sitting in the queue cannot be recalled, so a room that advanced early
-    WILL receive one. Answering it would evaluate the current round against the previous round's
-    listing.
+    The scenario is real: `_sync_timer` cancels the handle, but a `DeadlineReached` already in the queue
+    cannot be recalled, so a room that advanced early will receive one. Answering it would evaluate the
+    current round against the previous round's listing.
 
-    Round 2 is reached the way the game really does it: P-021 forbids assigning a token by hand, so a
-    token captured here is one the machine handed out, and the assertion is about the machine's memory
-    rather than about this test's ability to set up a state.
+    Round 2 is reached the way the game reaches it, so the token used is one the machine handed out
+    rather than one this test invented.
     """
     room = room_with_two_players
     draw = [drawn_listing(1700, "Brno"), drawn_listing(2400, "Brno"), drawn_listing(2100, "Brno")]
@@ -214,9 +211,8 @@ async def test_stale_deadline_is_discarded(room_with_two_players):
 
 
 async def test_guard_precedence(room_with_two_players):
-    """Which guard wins when two conditions are bad at once. P-023: 5f476bb changed
-    this order silently and no test protested - one test, because the matrix is the
-    thing that regressed, not the individual codes.
+    """Which guard wins when two conditions are bad at once - an order that once changed silently and no
+    test protested. One test, because the matrix is what regresses, not the individual codes.
     """
     room = room_with_two_players
     draw = [drawn_listing(1700, "Brno"), drawn_listing(2400, "Brno"), drawn_listing(2100, "Brno")]
@@ -238,9 +234,9 @@ async def test_guard_precedence(room_with_two_players):
 async def test_a_round_carries_its_listing_and_its_gallery(room_with_two_players):
     """Why the draw is a list of PAIRS and not two parallel lists.
 
-    Until 2026-12-01 `_open_round` emitted a literal `[]` where the photos go, and nothing noticed
-    because no test looked. A listing and its gallery travel together or they arrive mismatched:
-    round 2 showing round 1's bathroom is not a crash, it is a wrong game.
+    An `_open_round` that emits a literal `[]` where the photos go is not a crash, and nothing else looks
+    at the gallery. A listing and its photos travel together or they arrive mismatched, and round 2
+    showing round 1's bathroom is a wrong game rather than a failed one.
     """
     room = room_with_two_players
     draw = [drawn_listing(1700, photos=3), drawn_listing(2400, photos=1)]
@@ -289,8 +285,8 @@ async def to_game_over(room, prices=(1700,)):
 
 
 async def test_restart_game_returns_the_whole_room_to_the_lobby(room_with_two_players):
-    """#L223: "`restart_game` returns the whole room to the lobby with the same players", which is the
-    docx's *"místnost i hráči budou přesunuti zpět do Lobby"*. Same seats, same settings, scores zero.
+    """`restart_game` returns the whole room to the lobby with the same players: same seats, same
+    settings, scores zero.
     """
     room = room_with_two_players
     await to_game_over(room, prices=(1700, 2400))
@@ -310,8 +306,7 @@ async def test_restart_game_returns_the_whole_room_to_the_lobby(room_with_two_pl
 
 
 async def test_restart_game_needs_the_end_of_a_game_and_the_host(room_with_two_players):
-    """The transition is state-conditional, like `start_game` (#L76's "double `start_game`" bullet seen
-    from the other end), and it is a host's right — #L286's list of Host's rights ends with restart."""
+    """The transition is state-conditional, like `start_game`, and it is a host's right."""
     room = room_with_two_players
 
     assert (await room.handle(RestartGame(player_id="p1")))[0].code == "INVALID_STATE"
@@ -330,10 +325,10 @@ async def test_a_guess_held_over_from_the_last_game_does_not_score_in_the_new_on
         room_with_two_players):
     """The reason `_restart_game` rewinds `round_no` and does NOT rewind `round_token`.
 
-    Both games' first round are "round 1", so a rewound token would make game 1's frame valid currency
-    in game 2: a client still holding it would score a guess it never made in this game, and the guard
-    that exists to stop exactly that (#L171) would wave it through. Monotonic for the life of the room
-    is what the field is FOR, and this is the only transition that tempts anyone to undo it.
+    Both games' first round is "round 1", so a rewound token would make game 1's frame valid currency in
+    game 2: a client still holding it would score a guess it never made here, and the guard that exists
+    to stop exactly that would wave it through. The token is monotonic for the life of the room, and this
+    is the only transition that tempts anyone to undo it.
     """
     room = room_with_two_players
     await to_game_over(room)
@@ -372,9 +367,9 @@ async def test_game_no_counts_the_games_this_room_plays(room_with_two_players):
 # --- the crown: who loses it, and who only stops being able to use it -------------------
 
 async def test_a_host_who_leaves_leaves_the_room_hostless(room_with_two_players):
-    """#L223's fourth bullet starts here, and #L286 says what hostless means: *"host commands answer
-    NOT_HOST, the timer advances the room anyway"*. `leave_room` is a decision to stop being in the
-    room, so the crown goes with the player — and nobody inherits it, because host transfer is cut.
+    """Hostless means host commands answer `NOT_HOST` while the timer advances the room anyway.
+    `leave_room` is a decision to stop being in the room, so the crown goes with the player and nobody
+    inherits it — there is no host transfer.
     """
     room = room_with_two_players
     await room.handle(StartGame(player_id="p1", listings=[drawn_listing(1700, "Brno")]))
@@ -417,10 +412,9 @@ async def test_a_vanished_host_keeps_the_crown(room_with_two_players):
 
 
 async def test_a_hostless_room_plays_on_to_its_end(room_with_two_players):
-    """#L223 in full: *"host leaves mid-game and the game plays on hostless until the timer or
-    `close_room` ends it"*. No new mechanism buys this — `_waiting()` counts connected players only and
-    `REVEALING` closes itself (#L90) — which is precisely why host transfer could be cut (#L286) and
-    why this test is about proving the claim rather than making it true.
+    """A hostless room plays on until the timer or `close_room` ends it. No mechanism buys this:
+    `_waiting()` counts connected players only and `REVEALING` closes itself, which is why host transfer
+    could be left out at all.
     """
     room = room_with_two_players
     await room.handle(SetSettings(player_id="p1", city="Brno", rounds=1))

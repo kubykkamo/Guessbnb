@@ -1,20 +1,12 @@
-"""The three end-to-end claims F3 makes about a whole game (step 8).
+"""End-to-end claims about a whole game, over sockets.
 
-1. **The query budget** (#L204). Counted on the connection itself, over a game that actually
-   reaches `game_finished` — not over `draw_listings` in isolation, which `test_draw_listings.py`
-   already proves is one statement. What a game costs is the sum of everything that happens
-   between `create_room` and the final frame, and only a wrapper in front of the app's own
-   connection can say what that sum is.
-2. **No listing is dealt twice in one game**, over several games and several cities. The repository
-   version of this exists; this one goes through the policy layer, which is the layer that could
-   pad a short city and hand round 3 somebody else's flat.
-3. **A late guess is refused on the wire** — through `ws.py` and `protocol.py`, which is what
-   `test_state.py` cannot reach: it asserts the phase machine in the abstract, and the path a real
-   frame takes to that machine and back is new code.
+The query budget is counted on the app's own connection across a game that reaches `game_finished`, since
+only that covers everything between `create_room` and the final frame. No listing is dealt twice, checked
+through the policy layer rather than the repository. A late guess is refused on the wire, which is the
+path `test_state.py` cannot reach.
 
-Nothing here opens `data/` (#L260): every DB is `connect(":memory:")`, seeded, and handed to the
-app in place of the lifespan's. That swap is also what makes the count deterministic — a game drawn
-from the live file would depend on how many listings the ETL happened to fetch.
+No test opens `data/`: every database is `connect(":memory:")`, seeded, and passed to the app in place of
+the lifespan's. That swap is also what makes the query count deterministic.
 """
 
 import time
@@ -26,18 +18,16 @@ from src import config
 from src.game.selection import select_game_listings
 from src.repositories.db import connect
 from tests.conftest import CountingConn, Tap, seed_city
-from tests.wsclient import connect as ws_connect      # `connect` here means the DB
+from tests.wsclient import connect as ws_connect      # aliased: bare `connect` is the DB one, above
 from tests.wsclient import create_room, recv, send
 
 
 class Wire:
     """A `TestClient` socket that reads forward to the frame it wants and remembers the rest.
 
-    Reading forward rather than expecting an exact sequence is deliberate: `guess_ack` and
-    `guess_count` for one guess are ordered per recipient, not globally, so a test that pinned the
-    order would be testing the bus's queueing rather than the game. What is NOT tolerant is the
-    absence of the frame — that fails here, naming every frame it did see, instead of the next line
-    quietly asserting on the wrong dict.
+    Tolerant of order, never of absence. `guess_ack` and `guess_count` for one guess are ordered per
+    recipient, so pinning the sequence would test the bus's queueing rather than the game; a missing
+    frame fails here, naming every frame it did see.
 
     A `TestClient` socket has no read timeout, so the bound is frame count. A socket that falls
     silent still hangs, which is a property of the fixture this file inherited (see conftest's note
@@ -100,21 +90,12 @@ async def counted_app(client):
 # --- 1. the query budget ---------------------------------------------------------------
 
 async def test_a_whole_game_executes_the_draw_and_nothing_else(client, counted_app, monkeypatch):
-    """#L204 budgets **two** statements for a game, and a whole game of GUESTS executes **one**: the
-    draw. The write of the result exists now (F5/4), and it costs nothing here because there is nobody to
-    write — `record_game` returns before its first statement when no seat has an account, which is exactly
-    what #L223's "a host without `auth0_id` doesn't get persisted" costs at the database.
+    """A whole game of guests executes one statement: the draw. The result write exists but costs
+    nothing here, because `record_game` returns before its first statement when no seat has an account.
 
-    So the number is still 1, and it is 1 because somebody read what the statements were. `persisted`
-    flipped to True in F5/4 and that is the news this docstring said to look for; it is not edited
-    backwards.
-
-    **What this number becomes the day a game has accounts in it:** `1 draw + 1 gate + 1 INSERT + one
-    bump per account` = 3 + k, so a full room of ten is 13 and #L204's "two for the whole game" reads as
-    broken unless it is understood as what it always was — a constraint on the DRAW, whose real enemy is
-    one query per round for the photos. If this fails at anything else, read the statements before
-    touching the number: a per-guess or per-reconnect query would satisfy 3 + k too, and would be exactly
-    the thing worth finding.
+    If the count changes, read the statements before touching the number. With accounts in the room the
+    honest figure is 1 draw + 1 gate + 1 INSERT + one score bump per account — and a per-guess or
+    per-reconnect query would satisfy that formula too while being exactly the thing worth finding.
     """
     monkeypatch.setattr(state, "REVEAL_SECONDS", 0.05)   # the reveals, not the budget: 8 s x 3 of
     with client.websocket_connect("/ws") as ws:          # them would just slow the suite down
@@ -140,15 +121,12 @@ async def test_a_whole_game_executes_the_draw_and_nothing_else(client, counted_a
 # --- 2. no listing twice in one game ---------------------------------------------------
 
 async def test_no_listing_is_dealt_twice_in_one_game(db):
-    """Five rounds means five flats, and a repeat is a player who saw the answer in an earlier
-    round — the price was revealed with the results. `select_game_listings` is the layer that could
-    cause it: it must refuse a short city rather than pad, and a padded list looks exactly like a
-    successful draw in every test that draws once.
+    """Five rounds means five flats: a repeat is a player who already saw the answer with the previous
+    results. `select_game_listings` must refuse a short city rather than pad it, and a padded list looks
+    exactly like a successful draw in any test that draws once.
 
-    Three cities and five games each, because `RANDOM()` gets one chance per game: a draw that
-    repeats within one game but varies between games, or one that never varies at all, both hide
-    from a single call. The last assertion is what stops "no repeats" being satisfied by a draw that
-    is simply stuck on the same five rows.
+    Five games per city because `RANDOM()` gets one chance per game. The last assertion is what stops
+    "no repeats" being satisfied by a draw stuck on the same five rows.
     """
     cities = ("Prague", "Kladno", "Beroun")
     for city in cities:
@@ -184,11 +162,9 @@ async def press_on(tap: Tap) -> None:
 async def first_round(tap: Tap) -> dict:
     """The first `round_started`, or a skip that names the reason.
 
-    These are the only tests in the suite that ask the LIVE app to deal a game, which makes them the
-    only ones whose green depends on `data/` holding three in-band Prague listings — and `data/` is
-    gitignored (#L260), so a fresh clone has an empty one and `start_game` answers
-    `NOT_ENOUGH_LISTINGS`. That is a missing dataset, not a broken game, and it should be written
-    down as such instead of failing the suite for whoever clones next.
+    These are the only tests that ask the live app to deal a game, so their result depends on `data/`
+    holding three in-band Prague listings. `data/` is gitignored, so a fresh clone gets
+    `NOT_ENOUGH_LISTINGS` — a missing dataset, not a broken game.
     """
     opened = await tap.until("round_started", "error")
     if opened["t"] == "error" and opened["data"]["code"] == "NOT_ENOUGH_LISTINGS":
@@ -198,18 +174,14 @@ async def first_round(tap: Tap) -> dict:
 
 
 async def test_a_guess_after_the_round_closed_is_refused_on_the_socket(live):
-    """The wire twin of `test_state.py`'s phase assertions: a second guess with a token whose round
-    has already been scored must come back as an `error` frame and change nothing.
+    """The wire twin of `test_state.py`'s phase assertions: a guess carrying a token whose round was
+    already scored comes back as an `error` and changes nothing.
 
-    That path is new in F3 and the abstract version cannot cover it — the frame has to be accepted
-    by `protocol.py`'s `SubmitGuessPayload` (whose `round` field is only `ge=1`: a stale token is
-    VALID input, which is why `state.py`'s check is the wall, #L7), routed by `ws.py`, refused by
-    `state.py`, and turned back into a frame by `_wire`. Four places, and the state test exercises
-    one of them.
+    A stale token is valid input to `SubmitGuessPayload` (`round` is only `ge=1`), so `state.py` is the
+    wall — and this path crosses four components where the state test exercises one.
 
-    The reveal keeps its real 8 s here on purpose: the window this test lives in IS the reveal, and
-    shrinking it would make the test race its own premise. It costs nothing, because the test ends
-    inside the window.
+    The reveal keeps its real 8 seconds: the test lives inside that window, and shrinking it would make
+    the test race its own premise.
     """
     async with ws_connect(live) as ws:
         tap = Tap(ws)
@@ -256,17 +228,13 @@ async def test_the_reveal_says_when_the_next_round_opens(live):
 
 
 async def test_todays_token_is_yesterdays_answer_rejected(live):
-    """The other late guess: right phase, wrong round. Round 1's token replayed in round 2 must draw
-    `STALE_ROUND`, and the fresh token must still work straight afterwards — a refusal that poisoned
-    the round would be worse than no refusal at all.
+    """The other late guess: right phase, wrong round. Round 1's token replayed in round 2 draws
+    `STALE_ROUND`, and the fresh token still works immediately afterwards — a refusal that poisoned the
+    round would be worse than no refusal.
 
-    MEASURED, NOT ASSUMED: this test refuses a stale token (break `state.py`'s token check and it
-    fails), but it CANNOT catch `_wire` putting `round_no` on the wire where the token belongs, and
-    no test can today. `round_no` and `round_token` are both 0 at start and both incremented once per
-    `_open_round`, so they are equal in EVERY round — trap 7's "equal only in round 1" understates it;
-    they never diverge. The token therefore carries no information `round_no` does not, and it only
-    earns its name if something starts rotating it (F4's resume is the obvious candidate). Until
-    then, #L7's two-field distinction is a promise about a future the code does not yet keep. #deferred
+    Known limit: `round_no` and `round_token` are incremented together and never diverge, so the token
+    carries nothing `round_no` does not, and a swapped pair is invisible to this test and to every other
+    one today.
     """
     async with ws_connect(live) as ws:
         tap = Tap(ws)

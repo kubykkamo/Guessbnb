@@ -1,16 +1,10 @@
-"""How a test talks to the server. F2 step 6.
+"""How a test talks to the server. Two worlds, because one cannot do the job:
 
-Two worlds, because one cannot do the job — see the fixtures in `conftest.py`:
+    TestClient   same process as the app, so a test can touch `app.state`; one socket per test
+    live         a real uvicorn in a subprocess: two sockets, one event loop, real fan-out
 
-    TestClient   same process as the app, so a test can read and write `app.state` between
-                 frames. But ONE socket per test.
-    live         a real uvicorn in a subprocess, two sockets, one event loop, real fan-out.
-
-Everything in here takes an explicit deadline. The first time F2's fan-out was ever checked, a
-`receive_json()` that never returned sat for twenty-two minutes before anything said so
-(devlog `2026-11-29-04`). A test should fail in two seconds and name what it did see, so every
-helper below raises `AssertionError` with the received frame in the message rather than
-returning `None` and letting the next line confuse the reader.
+Every helper takes an explicit deadline and raises `AssertionError` naming the frame it did receive
+rather than returning None. A `receive_json()` that never returned once sat for twenty-two minutes.
 """
 
 import asyncio
@@ -26,8 +20,8 @@ SILENCE = 0.6      # how long "nothing arrives" has to look like nothing before 
 # --- the wire ----------------------------------------------------------------------
 
 def frame(t: str, **data) -> str:
-    """One envelope, `{"t", "seq", "data"}` (#L94). Inbound `seq` is 0 and ignored: the counter
-    is outbound-only, minted per room by `_next_seq`.
+    """One envelope, `{"t", "seq", "data"}`. Inbound `seq` is 0 and ignored: the counter is
+    outbound-only, minted per room by `_next_seq`.
     """
     return json.dumps({"t": t, "seq": 0, "data": data})
 
@@ -50,9 +44,8 @@ async def connect(url: str):
 async def create_room(ws, display_name: str) -> str:
     """Open a room on this socket and hand back its code.
 
-    No drain afterwards, and that is recent: the creator used to receive its own
-    `player_joined`, which every test then had to skip over. Since the bus learned to exclude
-    (devlog `2026-11-30-01`) the first event on a fresh socket is `room_joined` and nothing else.
+    No drain afterwards: the creator used to receive its own `player_joined`, which every test then had to
+    skip over. Since the bus learned to exclude, the first event on a fresh socket is `room_joined`.
     """
     await send(ws, "create_room", display_name=display_name)
     evt = await recv(ws)
@@ -69,13 +62,10 @@ async def join_room(ws, code: str, display_name: str) -> dict:
 
 
 def force_phase(client, code: str, phase) -> None:
-    """Put a room where no F2 command can take it, so the guard that reads the phase is testable.
+    """Move a room to a phase no command reaches, so the guard that reads the phase is testable.
 
-    This is the answer to step 6's `4003` paradox: `start_game` is not an F2 command, so a room
-    cannot leave `LOBBY` by itself — but `TestClient` shares this process's app object, so the
-    test may move the phase by hand and then ask the socket what happens. Reachable ONLY from
-    inside the process: against the `live` server there is no such door, which is the honest
-    limit of this test — it proves the guard, not the F3 code that will one day set the phase.
+    In-process only — against `live` there is no such door — so it proves the guard, not the route to
+    the phase.
     """
     client.app.state.rooms[code].phase = phase
 
@@ -111,8 +101,8 @@ async def recv_nothing(ws, timeout: float = SILENCE) -> None:
 
 
 async def recv_closed(ws, timeout: float = TIMEOUT) -> tuple[int, str]:
-    """The close code and reason the server sent — the only channel a WebSocket has for a
-    refusal with a *why*, since there are no status codes on this wire (#L129).
+    """The close code and reason the server sent — the only channel a WebSocket has for a refusal with a
+    why, since there are no status codes on this wire.
     """
     try:
         await asyncio.wait_for(ws.recv(), timeout)
@@ -126,21 +116,15 @@ async def recv_closed(ws, timeout: float = TIMEOUT) -> tuple[int, str]:
 
 
 def assert_no_price_leak(snapshot: dict, _path: str = "", *, top_level_only=()) -> None:
-    """Walk a `room_state` snapshot and prove no price-bearing key survived the redaction.
+    """Walk a payload and prove no price-bearing key survived the redaction.
 
-    The snapshot is the security boundary of the whole game (#L127, Q-005) and in F2 it leaks on
-    the FIRST frame, not in F3: `room_joined` carries `room_state` before any round exists, so a
-    `vars(room)` here would ship `draw` and `listing.price` to every client — and that was the first
-    trap on the register, because it meant F2 leaked and not only F3. Walking keys rather than
-    asserting one shape means the test still holds when
-    F3 adds real fields.
+    `room_state` is the game's security boundary and `room_joined` carries it before any round exists.
+    Walking keys rather than asserting one shape keeps the check true when new fields arrive.
 
-    `top_level_only` exempts names, and only as a key of the value handed in — never deeper. It
-    exists for one of them: F3 step 0 named the sanctioned public read model's field `listing`, on
-    `round_started`, so the name this walk used to refuse is now the name the game is required to
-    send. An exemption by NAME is only safe next to a whitelist of SHAPE, which is why
-    `test_no_price_leak.py` pairs it with `set(payload["listing"]) == set(ListingPublic.model_fields)`
-    — `price` cannot come back inside a key that is allowed, because the keys themselves are pinned.
+    `top_level_only` exempts names at the level handed in, never deeper. It exists for `listing` on
+    `round_started`, the sanctioned public read model, and an exemption by name is only safe beside a
+    whitelist of shape — which is why `test_no_price_leak.py` also pins
+    `set(payload["listing"]) == set(ListingPublic.model_fields)`.
     """
     banned = {"price", "draw", "listing", "listings", "answer", "correct"}
     if top_level_only:

@@ -1,19 +1,12 @@
-"""What the form promises, against what is actually enforced.
+"""What the form promises, against what is enforced.
 
-`index.html` puts `maxlength` on its inputs, and that is the browser refusing a 25th character of
-username SILENTLY — no error, no message, the player's typing simply stops arriving. It is only a kind way
-to behave for as long as the number agrees with the API. Change `USERNAME_MAX` to 32 and every form on the
-page starts throwing away names the server would happily have taken, in a way no other test would notice,
-because from the client's side nothing was ever rejected. So something has to compare the two. This is it.
+`maxlength` makes the browser refuse a 25th character silently, so a form capped below the API's limit
+throws away input with no message. Raising `USERNAME_MAX` alone would do exactly that, and no other test
+would notice.
 
-The limits are read out of the published contract rather than repeated here: FastAPI's own OpenAPI
-document for the REST body, pydantic's JSON schema for the wire. Nothing in this file knows that a
-username is 24 characters long, which is the whole point — a limit can be moved in `config.py` and these
-tests follow it, and only go red if the markup is left behind.
-
-There is no HTML parser in the dependencies, correctly so for three inputs, so the lookup is a regex over
-the one tag. It will not survive a reformatted page, and a failure naming the input it could not find is
-an honest complaint in that case rather than a wrong answer.
+Limits come from FastAPI's OpenAPI document and pydantic's JSON schema rather than being repeated here,
+so moving one in `config.py` keeps these green and only markup left behind turns them red. The lookup is
+a regex over one tag: there is no HTML parser in the dependencies.
 """
 
 import re
@@ -66,9 +59,9 @@ def test_the_seat_name_input_declares_what_the_wire_enforces():
 
 
 def test_the_password_hint_states_the_real_minimum():
-    """No `minlength` fires here — the page never submits a `<form>`, it clicks a button — so the
-    placeholder is the only advance warning a short password gets. It quotes a number from `config`, and
-    a placeholder that says 8 while `PASSWORD_MIN` says 12 is worse than saying nothing.
+    """No `minlength` fires here — the page clicks a button rather than submitting a form — so the
+    placeholder is the only advance warning a short password gets. A placeholder saying 8 while
+    `PASSWORD_MIN` says 12 is worse than saying nothing.
     """
     placeholder = re.search(r'placeholder="([^"]*)"', tag_of("password"))
     assert placeholder is not None, "the password input has no placeholder to warn with"

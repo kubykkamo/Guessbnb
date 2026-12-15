@@ -27,10 +27,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 class CountingConn:
     """Counts SQL statements by standing in front of the connection.
 
-    The query budget (#L204) is a claim about statements, so the only honest meter is one the code
-    under test cannot route around. `__getattr__` forwards the rest, which is what keeps the wrapper
-    invisible to code that also commits or reads `lastrowid` off a returned cursor — a meter that
-    changed how the code behaved would be measuring itself.
+    The query budget is a claim about statements, so the meter must be one the code cannot route around.
+    `__getattr__` forwards everything else, so the wrapper cannot change behaviour and measure itself.
     """
 
     def __init__(self, conn):
@@ -45,11 +43,10 @@ class CountingConn:
 
 
 async def seed_city(conn, city: str, n: int, *, first_price: float = 900.0, photos: int = 1) -> None:
-    """`n` listings in `city`, every one inside `PRICE_BAND` and each with `photos` pictures.
+    """`n` listings in `city`, every one inside `PRICE_BAND`, each with `photos` pictures.
 
-    Prices step by 100 so two listings can never share one, which is what makes "did the same flat
-    come back twice" answerable from the frames alone. `connect(":memory:")` already ran the schema;
-    `data/` stays untouched, as #L260 requires.
+    Prices step by 100 so no two share one, which is what makes "did the same flat come back twice"
+    answerable from the frames alone.
     """
     lo, _hi = PRICE_BAND
     for i in range(n):
@@ -68,23 +65,16 @@ async def seed_city(conn, city: str, n: int, *, first_price: float = 900.0, phot
 
 
 class Tap:
-    """A `live` socket that reads forward to the frame it wants and remembers the rest. Having a
-    deadline is the entire reason it exists.
+    """A `live` socket that reads forward to the frame it wants and remembers the rest.
 
-    Moved here from `test_game_flow.py` by F4, which is its second user — the same move
-    `CountingConn`'s note above asks for rather than writing the meter twice.
+    Reading forward is deliberate: `guess_ack` and `guess_count` for one guess are ordered per
+    recipient, so pinning the order would test the bus's queueing rather than the game. Absence is not
+    tolerated — that fails here, naming every frame it did see.
 
-    Reading forward rather than expecting an exact sequence is deliberate: `guess_ack` and
-    `guess_count` for one guess are ordered per recipient, not globally, so a test that pinned the
-    order would be testing the bus's queueing rather than the game. What is NOT tolerant is the
-    absence of the frame — that fails here, naming every frame it did see.
-
-    Which fixture the caller is on is not a preference. A `TestClient` read is a blocking call with
-    NO timeout, so when a mutation check neutered `state.py`'s token guard, test_game_flow HUNG for
-    ninety seconds instead of failing: a refused guess stops producing frames, and "no frame will
-    ever come" is invisible to a reader that has none. `live` + this fail in seconds and name what
-    they saw, which is why conftest built that second world at all (devlog `2026-11-29-04`,
-    twenty-two minutes of nothing).
+    The deadline is the reason this class exists. A `TestClient` read blocks with no timeout, so when a
+    mutation check removed `state.py`'s token guard the in-process test hung for ninety seconds instead
+    of failing: a refused guess stops producing frames, and "no frame will ever come" is invisible to a
+    reader that has none. On `live`, with this, it fails in seconds.
     """
 
     def __init__(self, ws):
@@ -108,10 +98,7 @@ class Tap:
 class StubActor:
     """Just enough of a `RoomActor` for `RoomSupervisor` tests: it records that it was stopped.
 
-    The supervisor's whole job is to reach an actor and stop it, so a fake that cannot answer
-    "were you stopped?" would leave the one thing worth asserting unasserted. It has no queue, no
-    task and no timer, which is also a statement: the supervisor touches none of those, it calls
-    `stop()` and nothing else.
+    No queue, no task, no timer, which is the statement: the supervisor calls `stop()` and nothing else.
     """
 
     def __init__(self):
@@ -124,9 +111,8 @@ class StubActor:
 class FakeClock:
     """A clock a test can move. The production twin is `room.SystemClock`.
 
-    `advance` rather than setting, because every test that needs time to pass wants the ORDER of events
-    to survive — a clock that could be wound backwards would let a deadline outrank its own round.
-    Milliseconds, matching `deadline_ms` on the wire, so no test has to convert and nothing rounds.
+    `advance`, never set: a clock that can wind backwards lets a deadline outrank its own round.
+    Milliseconds, matching `deadline_ms` on the wire, so nothing converts or rounds.
     """
 
     def __init__(self):
@@ -175,10 +161,9 @@ def room_with_two_players(clock):
 
 @pytest.fixture
 def client():
-    """The app in this process. Function-scoped on purpose: entering the context manager runs
-    lifespan(), so every test gets a fresh bus, a fresh room registry and a fresh seq counter.
-    Skipping the `with` leaves app.state empty and the endpoint dies on an AttributeError that
-    has nothing to do with what is under test.
+    """The app in this process. Function-scoped because entering the context runs lifespan(), so each
+    test gets a fresh bus, room registry and seq counter. Without the `with`, app.state is empty and the
+    endpoint dies on an AttributeError unrelated to what is under test.
     """
     with TestClient(app) as test_client:
         yield test_client

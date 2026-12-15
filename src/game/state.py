@@ -1,4 +1,6 @@
-"""State machine of one room - the only place that touches game state. See F1 in docs/backend_roadmap.md."""
+"""The state machine of one room. Only the room's own task mutates this state; everything else,
+including a reconnect and a seat upgrade, arrives as a command.
+"""
 
 from dataclasses import dataclass, field
 from enum import Enum
@@ -74,23 +76,16 @@ class NextRound:
 
 @dataclass(frozen=True)
 class RestartGame:
-    """#L221's transition and the docx's "Po ukončení hry má Host možnost spustit hru znovu". F1 never
-    built it; the command exists on the wire from F5 so the host has a way to ask."""
+    """GAME_OVER -> LOBBY, asked for by the host."""
     player_id: str
 
 @dataclass(frozen=True)
 class TokenRefresh:
-    """#L221's seat upgrade, and the reason `Player.user_id` is writable at all.
+    """A guest who logs in mid-game keeps their seat and starts counting as their account. This is
+    why `Player.user_id` is writable.
 
-    A guest who logs in mid-game keeps the seat they have and starts counting as their account, so the
-    game already half-played is saved rather than only the remainder. It is a command rather than
-    `me.user_id = user.id` written from `ws.py` for the third time in this project — #L48 gives the room's
-    task sole custody of the state, F2 step 5 paid the debt for `PeerLeft` (#L191), F4 for
-    `PeerReconnected`, and an endpoint that writes one field "because it is only one field" is how that
-    rule dies.
-
-    No event comes back: #L111-125 has no frame for it and the roster does not carry accounts, so the
-    upgrade is invisible to the room by design. The caller who needs proof is a test reading the seat.
+    A command, not `me.user_id = ...` written from `ws.py`: the room's task has sole custody of state.
+    It emits nothing — the roster carries no accounts, so the upgrade is invisible to the room.
     """
     player_id: str
     user_id: int
@@ -113,11 +108,7 @@ class PeerLeft:
 
 @dataclass(frozen=True)
 class PeerReconnected:
-    """F4's other half of `PeerLeft`: the seat came back on a new socket.
-
-    A command and not `player.connected = True` written from the endpoint, for the reason #L191
-    records — only the room's own task touches state, and F2 step 5 paid for that rule once already.
-    """
+    """A seat came back on a new socket. A command, not `player.connected = True` from the endpoint."""
     player_id: str
 
 # --- EVENTS ---
@@ -129,8 +120,7 @@ class PlayerLeft:
 
 @dataclass(frozen=True)
 class PlayerReconnected:
-    """Announces the return. The wire frame is `player_reconnected`, which #L123 already lists and
-    protocol.py has carried unused since F2 (its note names F4 as the third user of PlayerPayload)."""
+    """Announces the return; the wire frame is `player_reconnected`."""
     player_id: str
     display_name: str
 
@@ -370,19 +360,15 @@ class Room:
         return self._open_round()
 
     def _restart_game(self) -> list:
-        """GAME_OVER → LOBBY: same players, same settings, scores back to zero (#L221, and the docx's
-        *"místnost i hráči budou přesunuti zpět do Lobby"*).
+        """GAME_OVER -> LOBBY: same players, same settings, scores back to zero.
 
-        What is deliberately NOT reset is `round_token`. `_open_round` hands out token+1 and the check in
-        `_submit_guess` is the only thing between a stale guess and a scored one (#L171): wind the
-        counter back and a guess held over from the LAST game would be valid in the FIRST round of this
-        one, because both are round 1 carrying token 1. Monotonic for the life of the room is the whole
-        point of the field (#L7), and this transition is the first thing that could have tempted anyone
-        to rewind it. `round_no` does reset — it counts rounds of the game being played, which is what
-        the clients print — and the draw goes with it, since the next `start_game` deals a new one.
+        `round_token` is deliberately NOT reset. `_open_round` hands out token+1 and `_submit_guess`
+        rejects a stale one, which is the only thing between a held-over guess and a scored one: rewind
+        the counter and a guess from the last game is valid in round 1 of this one, since both carry
+        token 1. It counts up for the life of the room. `round_no` does reset, because clients print it
+        and the next `start_game` deals a new draw.
 
-        One `lobby_updated`, not a new event type: the roster is what changed (every score is 0), and the
-        frame that carries a roster already exists.
+        One `lobby_updated`: the roster changed and the roster frame already exists.
         """
         self.phase = Phase.LOBBY
         self.round_no = 0

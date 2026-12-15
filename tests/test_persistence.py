@@ -1,21 +1,10 @@
-"""F5 — the game ends and the score survives it. `tests/test_persistence.py` is #L218's file.
+"""The game ends and the score survives it.
 
-#L223, the acceptance list this file exists to hold:
+Three of the acceptance properties belong to `record_game` alone, so they are tested without a socket, a
+room or a clock. The rest need the wire.
 
-    `global_score` is an exact sum of round points (integer, no drift); repeated write of the same game
-    changes nothing; `restart_game` returns the whole room to the lobby with the same players; host
-    leaves mid-game and the game plays on hostless until the timer or `close_room` ends it; host's
-    `close_room` closes the room and disconnects everyone; a host without `auth0_id` doesn't get
-    persisted to the DB.
-
-Three of those six are properties of `record_game` alone, so they are tested here without a socket, a
-room or a clock — which is the whole point of the seam #L63 bought in F1. The rest need the wire and
-arrive with the step that puts them on it; each section below says which step owns it, because a test
-written before the code it tests is a test of a wish.
-
-An in-memory DB only, as #L260 requires: `data/` is gitignored and no test may open the live file.
-`db.connect(":memory:")` runs `schema.py` for free, so the real `game_result` — its CHECK, its unique
-index, its FK — is what these run against rather than a convenient subset of it.
+In-memory databases only — `data/` is gitignored and no test opens the live file. `connect(":memory:")`
+runs `schema.py`, so the real `game_result` table with its CHECK, unique index and FK is what runs here.
 """
 
 import pytest
@@ -82,9 +71,9 @@ async def rows_of(conn, user_id: int | None = None) -> list[dict]:
 # --- step 1: the write, without a socket ------------------------------------------------
 
 async def test_the_global_score_is_the_exact_integer_sum_of_the_round_points(db):
-    """#L223's first clause. `points()` returns ints and `score` is an INTEGER column, and the bullet
-    still needs asserting, because the way this breaks is silent: SQLite stores a float in an INTEGER
-    column without a word, and the drift shows up a month later as a leaderboard nobody can reconcile.
+    """`points()` returns ints and `score` is an INTEGER column, and this still needs asserting because the
+    way it breaks is silent: SQLite stores a float in an INTEGER column without complaint, and the drift
+    appears a month later as a leaderboard nobody can reconcile.
     """
     a = await account(db, "ada")
     b = await account(db, "bozena")
@@ -109,9 +98,9 @@ async def test_the_global_score_is_the_exact_integer_sum_of_the_round_points(db)
 
 
 async def test_writing_the_same_game_twice_changes_nothing(db):
-    """#L223's second clause, and the reason a gate stands in front of the INSERT rather than an
-    `INSERT OR IGNORE` alone: the ignore would skip the row and then bump the score a second time, so
-    the retry would be invisible in the table and loud in the leaderboard.
+    """Why a gate stands in front of the INSERT rather than an `INSERT OR IGNORE` alone: the ignore would
+    skip the row and then bump the score a second time, so the retry would be invisible in the table and
+    loud in the leaderboard.
     """
     ada = await account(db, "ada")
     args = dict(room_code="PRG002", game_no=1,
@@ -128,8 +117,8 @@ async def test_writing_the_same_game_twice_changes_nothing(db):
 async def test_the_game_number_is_what_separates_two_games_in_one_room(db):
     """Why `game_no` is half of the key rather than a timestamp or a `MAX(game_no) + 1` read at write
     time: a retry of a game already written must land on the SAME key, and `MAX + 1` would hand it the
-    next number and a second copy of the same scores. `Room.game_no` (step 2) is what keeps the number
-    honest; here it is only the key.
+    next number and a second copy of the same scores. `Room.game_no` is what keeps the number honest; here
+    it is only the key.
     """
     ada = await account(db, "ada")
 
@@ -161,9 +150,9 @@ async def test_two_seats_holding_one_account_write_one_row_and_bump_once(db):
 
 
 async def test_a_room_of_guests_issues_no_statements_at_all(db):
-    """#L223's last clause seen from underneath — nobody has an `auth0_id`, so nothing is written — and
-    the reason F3's two-statement budget (#L204) survives this phase: a game played by guests costs the
-    database nothing, so the count `test_game_flow.py` asserts does not move until a token does.
+    """Nobody has an `auth0_id`, so nothing is written — and this is why the two-statement game budget
+    survives this phase: a guest game costs the database nothing, so the count `test_game_flow.py` asserts
+    does not move until a token does.
 
     Counted on the connection, because "issues zero" is a claim about statements and a test that only
     reads the tables afterwards cannot tell an empty write from no write.
@@ -181,8 +170,7 @@ async def test_a_room_of_guests_issues_no_statements_at_all(db):
 
 
 async def test_a_host_without_an_auth0_id_is_not_persisted(db):
-    """#L223's last clause, said the way the card says it. The host is a guest here, so the room has
-    two scored players and persists exactly one of them.
+    """The host is a guest here, so the room has two scored players and persists exactly one of them.
     """
     guest_host = await standing(None, "host without an account", 250)
     member = await account(db, "ada")
@@ -203,7 +191,7 @@ async def test_a_host_without_an_auth0_id_is_not_persisted(db):
 async def app_db(client):
     """The app's connection replaced by an in-memory one, after lifespan opened the real one.
 
-    The same move `test_game_flow.counted_app` makes, for the same reason (#L260): lifespan opens
+    The same move `test_game_flow.counted_app` makes, for the same reason: lifespan opens
     `data/guessbnb.db`, and these tests WRITE rows — an account per token — into whatever they are
     pointed at. `ws.py` reads `app.state.conn` per command rather than at boot, so swapping between
     lifespan and the first frame is enough. Not moved to conftest until a third file wants it, which is
@@ -219,7 +207,7 @@ async def app_db(client):
 
 async def test_joining_with_a_token_seats_an_account(client, app_db):
     """The token is resolved by the endpoint and only the resulting integer travels inward —
-    `Room.handle()` never sees a connection (#L24) — but the effect has to be visible on the seat,
+    `Room.handle()` never sees a connection — but the effect has to be visible on the seat,
     because the seat is what `record_game` reads when the game ends.
     """
 
@@ -237,8 +225,7 @@ async def test_joining_with_a_token_seats_an_account(client, app_db):
 
 
 async def test_a_seat_without_a_token_stays_a_guest(client, app_db):
-    """#L223's last clause, one level above the write: no `auth0_id`, so no row — enforced by the seat
-    holding None, which is what `record_game` skips.
+    """No `auth0_id`, so no row — enforced by the seat holding None, which is what `record_game` skips.
     """
     with client.websocket_connect("/ws") as socket:
         wire = Wire(socket)
@@ -251,13 +238,12 @@ async def test_a_seat_without_a_token_stays_a_guest(client, app_db):
 
 
 async def test_token_refresh_upgrades_a_seat_mid_game(client, app_db):
-    """#L221's sentence, and the reason `Player.user_id` is writable at all: a guest who logs in keeps
-    the seat, so the whole game is saved and not only the part after they logged in.
+    """A guest who logs in mid-game keeps the seat, so the whole game is saved and not only the part after
+    they logged in. This is why `Player.user_id` is writable.
 
-    The upgrade goes through the room's queue rather than being assigned here, so the assertion reads
-    the seat and not a frame — there is no frame, deliberately, and the second half of this test is what
-    proves that: the command the client sends NEXT gets an answer with nothing about the upgrade in
-    front of it. `wsclient.recv_nothing` cannot do this job because `TestClient` reads block forever.
+    The upgrade is silent: it travels the room's queue and emits no frame, so the NEXT command the client
+    sends is what proves nothing was announced. `recv_nothing` cannot do that here, because `TestClient`
+    reads block forever.
     """
     with client.websocket_connect("/ws") as socket:
         wire = Wire(socket)
@@ -280,11 +266,10 @@ async def test_token_refresh_upgrades_a_seat_mid_game(client, app_db):
 async def test_the_upgrade_travels_through_the_rooms_own_queue(client, app_db, monkeypatch):
     """The one assertion that separates this from `me.user_id = account.id` written in the endpoint.
 
-    Both leave the same seat behind, so no test that reads the seat can tell them apart — and the second
-    one is the third repeat of a mistake this project has now recorded twice (#L191 for `PeerLeft`, F4
-    for `PeerReconnected`), which is why the rule is worth a test of its own rather than a comment. It
-    spies on `handle()` rather than on the bus, because the claim is about who WRITES the state: one task,
-    the room's.
+    Both leave the same seat behind, so no test that reads the seat can tell them apart, and letting the
+    endpoint write room state is a mistake this project has already made twice — which is why the rule has
+    a test rather than a comment. It spies on `handle()` rather than on the bus, because the claim is about
+    who writes the state: one task, the room's.
     """
     from src.game.state import Room
 
@@ -346,7 +331,7 @@ def play_to_the_end(wire: Wire, rounds: int = 3, price: int = 1234) -> dict:
 
     Guessing every round is not tidiness. In a solo room an unguessed round does not fail — it waits out
     `ROUND_SECONDS` and closes on the timer, quietly, so a test that only guesses round 1 passes and costs
-    30 s per round it forgot (this file took 90 s until `--durations` said so; devlog 2026-12-08).
+    30 s per round it forgot, which is how this file reached 90 s before `--durations` said so.
     """
     wire.send("start_game")
     for _round in range(rounds):
@@ -365,8 +350,8 @@ async def _fast_reveals(monkeypatch, seconds: float = 0.05):
 
 
 async def test_a_finished_game_is_written_and_the_leaderboard_reads_it(client, game_db, monkeypatch):
-    """#L221's whole purpose in one run, and #L297's read beside it: the write happens, the bump lands,
-    and the ordering that IS the ranking puts that account at the top.
+    """The whole point in one run: the write happens, the bump lands, and the ordering that IS the ranking
+    puts that account at the top.
 
     `persisted` is asserted True because the write ran. That the value is in the frame at all is the
     reason the write sits in `publish` before the frame is handed to the bus rather than after it.
@@ -403,8 +388,8 @@ async def test_a_finished_game_is_written_and_the_leaderboard_reads_it(client, g
 
 
 async def test_a_guest_upgraded_mid_game_is_credited_for_the_whole_game(client, game_db, monkeypatch):
-    """#L221, the sentence the seat upgrade exists for: *"their seat is upgraded so the whole game is
-    saved, not just the remainder"*.
+    """What the seat upgrade exists for: a player's whole game is saved, not just the part after they
+    logged in.
 
     The mechanism is boring on purpose — the account goes on the SEAT and the write happens at the end —
     and that is precisely what makes it correct: nothing has to remember which rounds a player was a
@@ -448,8 +433,8 @@ async def test_a_guest_upgraded_mid_game_is_credited_for_the_whole_game(client, 
 
 
 async def test_a_failed_write_is_declared_and_the_room_survives_it(client, game_db, monkeypatch):
-    """Risk #L255, the one F5 cannot fix: if the write fails, the points are on the players' screens and
-    not in the leaderboard, and the ONLY defence is that the frame says so.
+    """The risk that cannot be engineered away: if the write fails, the points are on the players' screens
+    and not in the leaderboard, and the only defence is that the frame says so.
 
     So the test is not "the exception propagates" — it must not, because an exception here kills the
     room's actor task and a dead actor is a room that hangs, not a room that lost paperwork. The test is
@@ -515,8 +500,7 @@ async def test_a_score_that_is_not_an_int_is_refused(db):
 # three names this one went by precisely because nothing on the socket ever proved it existed.
 
 async def test_play_again_returns_the_room_to_its_own_lobby(client, game_db, monkeypatch):
-    """#L223's third clause over a socket: *"restart_game returns the whole room to the lobby with the
-    same players"* — and the docx's *"místnost i hráči budou přesunuti zpět do Lobby"*.
+    """Over a socket, `restart_game` returns the whole room to the lobby with the same players.
 
     The client learns about it from `lobby_updated`, which is the frame the transition already emits. No
     new frame, no new client state: the lobby renderer is the one that has worked since F2.
@@ -556,12 +540,10 @@ async def test_play_again_returns_the_room_to_its_own_lobby(client, game_db, mon
 async def test_play_again_is_refused_before_the_game_ends(client, game_db, monkeypatch):
     """Asked mid-round, `restart_game` answers `INVALID_STATE` on the wire.
 
-    This is worth a wire test even though `test_state.py` pins both guards, because what the socket proves
-    is different: the frame DECODES (a command absent from `protocol.py`'s union is answered `BAD_MESSAGE`,
-    which is the bug this step existed to fix) and it reaches `handle()`, whose phase guard then refuses.
-    The `NOT_HOST` half is deliberately NOT repeated here — it needs a second live seat, and `client` gives
-    a test one socket. `test_restart_game_needs_the_end_of_a_game_and_the_host` covers it a level lower,
-    where one dict of players is enough.
+    Worth a wire test although the guards are pinned at state level: a command missing from
+    `protocol.py`'s union is answered `BAD_MESSAGE`, which is the bug this guards, and only a socket
+    shows the frame decoding and reaching `handle()`. The `NOT_HOST` half needs a second seat, which
+    `client` cannot give, so it is covered a level lower.
     """
     await _fast_reveals(monkeypatch)
 
@@ -585,7 +567,7 @@ async def test_two_games_in_one_room_are_two_rows_and_one_sum(client, game_db, m
     that the ROOM counts its games rather than the database guessing at write time, because a write retried
     against `MAX(game_no) + 1` would be a second copy of the same scores.
 
-    Both games are written, both are counted, and `global_score` is their exact sum: #L223's first clause
+    Both games are written, both are counted, and `global_score` is their exact sum — the exact-sum claim
     checked across a restart rather than within one game.
     """
     await _fast_reveals(monkeypatch)
@@ -615,10 +597,9 @@ async def test_two_games_in_one_room_are_two_rows_and_one_sum(client, game_db, m
 # --- step 6: the global leaderboard, which is a sort and nothing more -----------------------
 
 async def test_the_leaderboard_lists_accounts_best_first(client, app_db):
-    """#L221's `GET /api/leaderboard`, and #L297's reading of *"přepočítá jejich umístění"*: the ordering
-    IS the ranking, so there is no rank column to keep correct and nothing to re-run when a newcomer
-    arrives. Two accounts, two scores, and an explicit `auth0_id` written for the third so the read has
-    someone to leave out.
+    """The ordering IS the ranking, so there is no rank column to keep correct and nothing to re-run when a
+    newcomer arrives. Two accounts, two scores, and an explicit `auth0_id` written for the third so the
+    read has someone to leave out.
     """
     ada = await account(app_db, "ada")
     bozena = await account(app_db, "bozena")
@@ -633,7 +614,7 @@ async def test_the_leaderboard_lists_accounts_best_first(client, app_db):
 
 
 async def test_the_leaderboard_shows_a_name_and_a_score_and_nothing_else(client, app_db):
-    """#L256 is this endpoint's whole risk register: it publishes names. What it must not publish is the
+    """This endpoint publishes names, which is its whole risk. What it must not publish is the
     subject claim that keys the account, or the row's primary key — `auth0_id` is how an account is found
     from a token, which makes it the least useful secret on the row and the most expensive one to print.
 
@@ -651,8 +632,8 @@ async def test_the_leaderboard_shows_a_name_and_a_score_and_nothing_else(client,
 
 
 async def test_a_guest_never_appears_on_the_leaderboard(client, game_db, monkeypatch):
-    """#L223's last clause, seen from the endpoint this time: the guest who played and scored is simply
-    not there, because no row was ever written for them — not filtered out at read time.
+    """The guest who played and scored is simply not there, because no row was ever written for them — not
+    filtered out at read time.
     """
     await _fast_reveals(monkeypatch)
 
@@ -684,7 +665,7 @@ async def test_the_leaderboard_shows_the_account_that_just_finished(client, game
 
 
 async def test_the_leaderboards_limit_refuses_rather_than_lying(client, app_db):
-    """`limit` is bounded by `Query(ge=1, le=50)`, the wire models' own `ge=/le=` habit (#L248). Refusing
+    """`limit` is bounded by `Query(ge=1, le=50)`, the same habit as the wire models' `ge=/le=`. Refusing
     a `limit=0` is the point: silently answering with an empty list would look like an empty leaderboard,
     which is a different claim and a true-looking wrong one.
     """

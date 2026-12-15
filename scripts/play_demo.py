@@ -1,28 +1,15 @@
 #!/usr/bin/env python
-"""Play a whole game of Guessbnb against a running server. F3 step 7.
+"""Play a whole game against a running server, printing every frame each seat receives.
 
-Not a test — a run you do with your eyes open, kept in a file so that F4, F5 and F6 each have
-something to be accepted against (roadmap #L267: it "serves as manual acceptance for every
-subsequent phase"). The harness it is built from is `tests/wsclient.py` turned the right way
-round: there the assertions drive the socket, here the game does and the printing is the product.
-
-    uvicorn src.api.main:app --port 8000       # NO --reload: it restarts the process on every save,
-                                               # and rooms live in RAM, so a save mid-round cancels the
-                                               # round's deadline and the game appears to freeze
+    uvicorn src.api.main:app --port 8000       # no --reload: rooms live in RAM
     python scripts/play_demo.py --players 3 --rounds 3
 
-Every frame every seat receives is printed with its `seq`, in arrival order, so the fan-out is
-visible as it happens: `round_started` carries a `listing` with no price in it, `guess_count`
-counts heads and never values (#L127), and the last round's reveal closes itself with nobody
-pressing anything — which is the part worth watching.
+Not a test. It is built on `tests/wsclient.py` turned the other way round: there assertions drive the
+socket, here the game does. Worth watching: `round_started` carries a listing with no price, `guess_count`
+counts heads and never values, and the last reveal closes by itself.
 
-Exit status: 0 only if every seat saw exactly one `game_finished`. Anything else is 1, so
-`play_demo.py && echo ok` is a real gate, and a connection problem is 2 so a forgotten server is
-not mistaken for a broken game.
-
-Guesses are spread evenly across `PRICE_BAND` and chosen without knowing anything about the
-listing: this script is a client, not an oracle, and the spread is what makes the scoreboard
-non-trivial (step 6's first run scored everyone 0, which proves plumbing but not arithmetic).
+Exit 0 only when every seat saw exactly one `game_finished`, 1 otherwise, 2 on a connection failure so a
+forgotten server is not reported as a broken game.
 """
 
 import argparse

@@ -1,35 +1,16 @@
-"""The /ws endpoint. F2 step 5 — two tasks per connection, a room task, and clean goodbyes.
+"""The /ws endpoint: two tasks per connection, plus the outbound snapshot.
 
-The endpoint's whole judgement is: which socket did this frame arrive on, and which sockets
-does the answer belong to. No game logic here — legality is Room.handle()'s (#L24) — and no
-clock arithmetic either. What does live here: the socket, the two tasks, the
-routing, and the outbound snapshot.
+What is decided here is routing — which socket a frame arrived on, and which sockets the answer
+belongs to. Legality is `Room.handle()`'s and timing is `RoomActor`'s. The state machine never sees a
+connection: the three database touches (token to account at seating and on `token_refresh`, the draw at
+`start_game`, the finished game in `publish`) are all in this file, never inside a `handle()` call.
 
-The rule "no DB here" that this docstring used to state died of neglect, not of decision — `start_game`
-has queried the draw through `app.state.conn` since F3 — so it is now written as what is true: three
-touches, each in the half of the file that owns it, and none of them inside `Room.handle()`. Resolving a
-token at seating and `token_refresh` (`api/auth.py`), and the draw at `start_game`
-(`game/selection.py`). A third is coming in F5/4 — the write of a finished game, from `publish`, which is
-where the frame that reports `persisted` is built. What stays absolute is the reason the sentence was ever
-written: the state machine never sees a connection.
-The routing is room-scoped since step 5 — the bus keys
-queues by (room_code, player_id), so one lobby's events reach exactly one lobby — and every
-fan-out here says which room it means.
+Queues are keyed by (room_code, player_id), so every fan-out names the room it means. A disconnected
+seat keeps its place, scores 0 for the rounds it misses and stays in the results; `MAX_PLAYERS` counts
+*connected* players, which is what stops those seats filling a room.
 
-Still absent, each owed to a step that is named rather than guessed at:
-  * write() assumes it owns the socket's goodbye. If the socket dies while an event is queued,
-    send_text raises and the exception travels out through asyncio.wait's task.result() —
-    uvicorn logs a 500 and the client sees 1006 where a quiet return would do.
-  * RoomSupervisor is built (F4) and lives in game/room.py, on app.state as #L166 asked. It reaps a
-    room once nothing in it is connected, after the grace window a departed player has to `resume`.
-    What it deliberately does NOT do is drop a ghost seat out of a room that still has somebody in
-    it: #L214 wants the round to evaluate "with a ghost seat in the roster", so a ghost keeps its
-    seat, keeps scoring 0 for the rounds it misses and appears in the results. MAX_PLAYERS counts
-    *connected* players (#L351), which is what stops those ghosts locking the room against joins.
-  * 4003 (joining a room that is already running) was the paradox of F2: the guard shipped a phase
-    before any command could leave LOBBY, so no socket could ever reach it and it was provable only
-    at Room level. F3 removed the unreachability by adding `start_game`, and both ways of proving it
-    now exist — `force_phase` for the in-process socket, a real second joiner on `live`.
+Known rough edge: if the socket dies with an event still queued, `send_text` raises and the client sees
+1006 instead of a clean close.
 """
 
 import asyncio
@@ -79,11 +60,9 @@ _CODE_RETRIES = 10    # picked. 32^6 codes makes exhaustion unreachable; the bou
 
 
 def _new_code(rooms: dict) -> str | None:
-    """A free room code, retried on collision. CODE_ALPHABET says nothing about
-    collisions (Q-010), so the retry is ours. Takes the registry, so `in` is a key test.
+    """A free room code, retried on collision — the alphabet says nothing about collisions.
 
-    Nothing is printed here: this used to `print(code)` on every create_room, which put every
-    room code in the server's stdout — a code is the whole of a room's unauthenticated address.
+    Nothing is logged: a room code is the whole of a room's unauthenticated address.
     """
     for _ in range(_CODE_RETRIES):
         code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(ROOM_CODE_LENGTH))
@@ -93,19 +72,13 @@ def _new_code(rooms: dict) -> str | None:
 
 
 def _seat(room: Room, display_name: str, *, host: bool = False, user_id: int | None = None) -> Player:
-    """Put a player in the roster and hand back the seat.
+    """Add a player to the roster.
 
-    Room has no create command and no join command (#L98-109 lists neither): seating is
-    registry work, not a phase transition, so it happens here and not in handle(). The
-    direct write into room.players is planned debt — from step 4 on, only the room's own
-    task touches state (#L48).
-
-    `user_id` rides along for the same reason and gets the same exemption: it is known at
-    the moment of seating (the token was resolved by the endpoint, which is the only thing
-    holding a DB connection here), and a seat that had to be upgraded one turn after it was
-    created would briefly be a guest who is not one — long enough for `record_game` to skip
-    them if the game ended inside that beat. Arriving mid-game is the other case and that
-    one DOES go through the queue, as `TokenRefresh`.
+    Seating is registry work, not a phase transition, so it happens here and writes `room.players`
+    directly instead of going through the room's queue. `user_id` is set in the same breath for the same
+    reason: a seat that became an account one turn later would spend that turn a guest, long enough for
+    `record_game` to skip it if the game ended inside it. A seat that gains an account mid-game does take
+    the queue, as `TokenRefresh`.
     """
     player = Player(player_id=str(uuid.uuid4()), display_name=display_name, is_host=host,
                     user_id=user_id)
@@ -120,13 +93,9 @@ def _player_dict(p) -> dict:
 
 
 def _snapshot(room: Room) -> dict:
-    """What a client is allowed to see, built field by field. Never vars(room) (#L227).
-
-    vars(room) would ship draw and listing — every remaining price in the game — plus
-    guesses, which #L127 withholds even in guess_count. Those three are absent because
-    this function never names them: a field added to Room stays invisible here until
-    added by hand. That is what makes it safe to reuse as the answer to `resume`, which
-    is what F4 now does with it — the sentence this docstring used to predict.
+    """What a client may see, assembled field by field. Never `vars(room)`, which would ship the
+    undrawn listings and every price in the game. A new `Room` field stays invisible here until it is
+    added by hand, which is what makes this safe to reuse as the answer to `resume`.
     """
     return {
         "code": room.room_code,
@@ -153,21 +122,12 @@ def _snapshot(room: Room) -> dict:
 
 
 def _find_seat(app, player_id: str) -> tuple[Room, Player] | None:
-    """The room holding this seat id, if any room holds it.
+    """The room holding this seat id, if any.
 
-    A scan, and deliberately. `resume` carries no room code: #L213 says the player reconnects "with
-    the `player_id` the client kept", and ws.js wrote down the same promise before this command
-    existed (`resume { player_id }`, ws.js's note above `rememberYou`). So either the frame grows a
-    field the spec does not have, or a `player_id -> room_code` index is added and becomes a fifth
-    thing to keep in sync — written on every seat, dropped on every reap, and wrong for the whole
-    life of any bug found in either place. Rooms are few, resumes are rare, and a uuid4 cannot be in
-    two rooms at once, so the scan is exact, needs no state and cannot drift.
-
-    This is also the whole of F4's seat authentication, and it deserves to be said out loud rather
-    than left as an absence: a player_id is a bearer credential nobody proved possession of. F6 made
-    tokens real but did not change this — `resume` does not compare a token against the seat it is
-    handed, because #L221 mandates the upgrade for `token_refresh` and nothing asks for it here. Anyone
-    who guessed a live uuid4 could still sit in that seat and watch. Q-013 stays open.
+    A scan rather than an index: `resume` carries no room code, and a `player_id -> room_code` index
+    would be one more thing written on every seat and dropped on every reap. Rooms are few, resumes are
+    rare, and a uuid4 cannot be in two rooms. The id is a bearer value — nothing here compares a token
+    against the seat it unlocks, which README records under Limitations.
     """
     for room in app.state.rooms.values():
         if (player := room.players.get(player_id)) is not None:
@@ -176,18 +136,9 @@ def _find_seat(app, player_id: str) -> tuple[Room, Player] | None:
 
 
 def _next_seq(app, code: str) -> int:
-    """The room's monotonic event number (#L94).
-
-    Still nothing reads it, and F4 did not change that: the acceptance that would have read it —
-    "0 duplicate seq, 0 gaps" — went out with the replay buffer on 2026-11-29 (#L289), and
-    `resume` answers with a snapshot instead of a replay, so it never looks at the `last_seq` the
-    client sends. The counter stays because it is free and because #L211 wants it minted from the
-    first event: it is how a future client finds out it missed something.
-
-    It sits on app.state.seqs and not in the bus, even though the bus is where step 3 said it
-    would go: the registry is still flat (see bus.py's KNOWN LIMIT), so moving a per-room
-    counter into a process-wide object would be the wrong half of the move. Both travel
-    together when registration becomes room-scoped.
+    """The room's monotonic event number. Nothing reads it yet — `resume` answers with a snapshot,
+    not a replay, so no client's `last_seq` is ever consulted. Lives on `app.state.seqs` while the bus
+    registry is process-wide; a per-room counter belongs with a room-scoped registry, not beside it.
     """
     seq = app.state.seqs.get(code, 0) + 1
     app.state.seqs[code] = seq
@@ -195,12 +146,9 @@ def _next_seq(app, code: str) -> int:
 
 
 def _joined(app, room: Room, me: Player) -> EvtRoomJoined:
-    """room_joined — the one reply both create_room and join_room send (#L113).
-
-    Shared so the snapshot and the seq stamp are written once. No token is looked at HERE — seating
-    resolved it two lines earlier and the answer went into the seat, not into this frame: an account is
-    not something a client is told about anybody but itself, and #L113-125 gives `room_joined` a `you`
-    and a roster, neither of which carries one.
+    """`room_joined`, the one reply both `create_room` and `join_room` send. Shared so the snapshot
+    and the seq stamp are written once. It carries no account id: seating resolved the token and put
+    the answer in the seat, and this frame goes to other players too.
     """
     return EvtRoomJoined(
         seq=_next_seq(app, room.room_code),
@@ -214,13 +162,8 @@ def _joined(app, room: Room, me: Player) -> EvtRoomJoined:
 
 
 def _player_joined(app, room: Room, me: Player) -> EvtPlayerJoined:
-    """player_joined — what the room learns when someone is seated (#L123).
-
-    The event step 3 exists to deliver. Stamped from the same room counter as room_joined,
-    because #L94 counts events per room and F4's acceptance is "0 duplicate seq, 0 gaps"
-    (#L214): an event that skips the counter is a gap, so minting happens here and never at
-    the call site. PlayerPayload is shared with player_left and player_reconnected, so step
-    5 builds this shape again and F4's a third time.
+    """`player_joined`, stamped from the same counter as `room_joined`: an event that skips the
+    counter is a gap in it, so numbering happens here and never at the call site.
     """
     return EvtPlayerJoined(
         seq=_next_seq(app, room.room_code),
@@ -322,36 +265,19 @@ def _wire(app, room, event):            # state.py event -> wire model, the #L24
             return None
 
 def _rehydrate(app, room: Room) -> list:
-    """The frame(s) that put a returning player back into the phase they are actually in.
+    """The frames that put a returning player back into the round they are actually in. A room
+    snapshot has no listing in it, and the listing is what a player needs in order to guess.
 
-    `room_joined` answers the question #L214 asks — phase, round number, round token — and it is not
-    enough to PLAY: a snapshot of a room does not contain the flat whose price is being guessed, and
-    30 s of a round is the whole game from the player's side. This builds that missing frame from the
-    room's own fields and it goes to ONE queue, the returner's.
+    Built by calling `_wire`, never assembled here: `_wire`'s `RoundStarted` arm is the single place a
+    `Listing` becomes a `ListingPublic`, and a resume that redacted its own payload would be a second
+    boundary to get wrong. Delivery is private, numbering is not, so these frames take `_next_seq` like
+    any other.
 
-    It goes through `_wire` rather than building a frame here, which is the entire point: the
-    `RoundStarted` arm of `_wire` is the single place a `Listing` becomes a `ListingPublic` (#L127),
-    and a resume that assembled its own listing payload would put a second redaction boundary beside
-    it — one to remember, one to get wrong. Reusing the arm means a resumed frame is redacted exactly
-    as the original was, because it IS the original, rebuilt from the same fields.
-
-    The frames take numbers from `_next_seq` like any other, for the reason the `GuessAck` arm gives:
-    what is private about these is their delivery, not their numbering.
-
-    Phase by phase:
-
-      * `ROUND_OPEN` — `round_started`, the same one the room saw when the round dealt. The client's
-        existing handler paints the photo, the map and the countdown from it, so nothing on the client
-        needed learning a new frame.
-      * `GAME_OVER` — `game_finished`. A finished room lingers until its grace runs out, and a player
-        who comes back to one is otherwise left standing in a lobby with no game. The standings are
-        rebuilt from `room._standings()`, the same call `_advance` passed to the original.
-      * `REVEALING` — deliberately nothing. `RoundEnded`'s `results` are assembled inside `_evaluate`
-        and never kept on the room, so resending one would mean a new Room field to remember for an
-        eight-second window. The reveal closes by itself and the next `round_started` paints the
-        screen, which makes the gap a short one rather than a stuck one. Recorded in OPEN.md.
-      * `LOBBY` — nothing; the snapshot is the whole picture. `STARTING` and `FINISHING` cannot be
-        observed from outside a single `handle()` call (#L219, Q-011).
+      ROUND_OPEN  -> `round_started`, the frame the client already knows how to paint.
+      GAME_OVER   -> `game_finished`, standings rebuilt from `room._standings()`.
+      REVEALING   -> nothing. That round's results are assembled inside `_evaluate` and never kept on
+                     the room, and the reveal ends by itself within seconds.
+      LOBBY       -> nothing; the snapshot is the whole picture.
     """
     match room.phase:
         case Phase.ROUND_OPEN:
@@ -365,11 +291,10 @@ def _rehydrate(app, room: Room) -> list:
 
 
 def _send_to_room(ws, room: Room, cmd) -> bool:
-    """Hand a command to the room's own task. False if the room is gone.
+    """Hand a command to the room's own task; False if the room is gone.
 
-    Returns rather than raises, because close_room deletes the queue and a guest can be holding
-    a `room` reference to a room that no longer exists. Letting that raise KeyError would kill
-    read() mid-request and take the socket down with it.
+    Returns rather than raises because `close_room` deletes the queue while a socket may still hold the
+    `Room`, and a KeyError here would kill `read()` and take the connection down with it.
     """
     target = ws.app.state.actors.get(room.room_code)
     if target is None:
@@ -379,11 +304,9 @@ def _send_to_room(ws, room: Room, cmd) -> bool:
 
 
 async def _room_gone(ws, q: asyncio.Queue) -> None:
-    """Answer, then end this connection cleanly — the room was closed under it.
-
-    The order matters: the refusal and the None sentinel go in first, so write() delivers the
-    error and returns before close(). Exiting read() with a KeyError instead would leave the
-    endpoint without a close frame and the client would see 1006, "the connection died".
+    """Refuse, then end the connection cleanly — the room was closed under it. The refusal and the
+    sentinel are queued before `close()` so `write()` can deliver the reason; closing first leaves the
+    client with a bare 1000 and no explanation.
     """
     q.put_nowait(_refuse("ROOM_CLOSED", "this room no longer exists"))
     q.put_nowait(None)
@@ -396,12 +319,10 @@ async def _room_gone(ws, q: asyncio.Queue) -> None:
 # --- the two tasks of one connection -------------------------------------------------
 
 async def write(ws: WebSocket, connection: dict) -> None:
-    """The connection's second task: empty this connection's queue, forever.
+    """This connection's outbound task: drain its queue, forever.
 
-    Its own task because one loop cannot read and wait at the same time — the idea this step
-    is built around. encode() happens here and not in the bus, so a queue always holds wire
-    models and never strings; step 4's room loop will then be able to emit without ever
-    learning that sockets exist.
+    A separate task because one loop cannot read and wait at once. Encoding happens here so a queue
+    only ever holds wire models, which lets the room loop emit without learning that sockets exist.
     """
     queue: asyncio.Queue = connection["queue"]
     while True:
@@ -415,10 +336,8 @@ async def write(ws: WebSocket, connection: dict) -> None:
 
 
 async def read(ws: WebSocket, connection: dict) -> None:
-    """The connection's first task: receive, route, hand whatever comes back to the queue.
-
-    No branch calls ws.send_text any more — every one of them ends in a put, which is the
-    visible half of splitting a connection in two.
+    """This connection's inbound task: receive, route, queue whatever comes back. No branch sends on
+    the socket directly; every one of them ends in a put.
     """
     room: Room | None = None
     me: Player | None = None
@@ -701,21 +620,13 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     "NOT_YET", f"{type(later).__name__} is wired in a later step"))
 
 async def _persist_results(app, room: Room, standings: list[dict]) -> bool:
-    """Write a finished game, and answer whether it is in the database. #L221's `record_results`.
+    """Write a finished game and report whether it is in the database.
 
-    The standings are the ones already on the frame, with `user_id` added — the repository takes plain
-    rows so it can stay ignorant of `Room` (#L24), and reading the accounts out of the seats is this
-    file's job. Passing the frame's own list rather than calling `room._standings()` again is what makes
-    it impossible for the client to be shown one thing and the leaderboard to be written another.
-
-    True means the write ran, INCLUDING the case where there was nothing to write: a room full of guests
-    persists zero rows and has not failed at anything. That reading is the field's own (#L149: "False
-    when the write of the result failed"), and it is the direction risk #L255 chose — `persisted` is the
-    flag that declares a loss, so it must not cry wolf at a guest game or players stop trusting it.
-
-    Every exception is swallowed on purpose and turned into False. The alternative is one bad row taking
-    the room task down with it, and a dead actor is a room that hangs rather than a room that lost its
-    paperwork. The traceback is still logged, because a silent False is a bug report nobody can read.
+    The standings are the frame's own rows plus `user_id`, so a client cannot be shown one ranking
+    while the leaderboard is written another. True includes the case of nothing to write: a room of
+    guests persists zero rows and has not failed at anything. Every exception becomes False instead of
+    escaping — a dead actor hangs the room, and this is only lost paperwork — and is logged on the way
+    out, because a silent False cannot be debugged.
     """
     rows = []
     for row in standings:

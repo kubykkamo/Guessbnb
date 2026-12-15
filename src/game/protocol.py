@@ -1,15 +1,7 @@
-"""Wire envelope - {"t", "seq", "data"} per docs/backend_roadmap.md #L94.
+"""The wire: `{"t", "seq", "data"}`, one pydantic model per command and per event.
 
-Boilerplate copy of the two tables in the roadmap: commands #L98-109 (client -> server)
-and events #L113-125 (server -> client). Nothing here decides anything; validation is
-all it does. The mapping between these and the in-process dataclasses in state.py lives
-in api/ws.py, so game logic never sees a socket (#L24).
-
-Names are prefixed Cmd / Evt on purpose: state.py already has SetSettings, StartGame,
-SubmitGuess and NextRound as commands, and two types of one name in one file is P-017.
-
-Any Field bound that the roadmap does not state is marked "picked" and commented -
-those are numbers I chose, not spec.
+Nothing here decides anything. The mapping to state.py's in-process commands lives in `api/ws.py`,
+so game logic never sees a socket. Cmd/Evt prefixes avoid clashing with state.py's own command names.
 """
 
 from typing import Annotated, Literal, Union
@@ -35,17 +27,11 @@ class JoinRoomPayload(BaseModel):
 
 
 class ResumePayload(BaseModel):
-    """F4 as reduced on 2026-11-29 (#L213): a resume is **the seat id the client kept**, and the
-    only required field is therefore the seat id.
+    """A resume is the seat id the client kept, so that is the only required field.
 
-    The other two were written for the design that got cut and cannot be dropped, only demoted —
-    as long as either was required, the frame the card's own demo needs could not be sent at all:
-
-      * `token` was required, and there were no tokens to send. It stays optional, which is what
-        keeps guest play working; `resume` still does not check one (api/ws.py `_find_seat`).
-      * `last_seq` was the replay buffer's cursor and nothing reads it — #L211: "only its consumer
-        is gone". Kept with a default so a client that does not know about it still parses, and so
-        adding a buffer later changes no frame.
+    `token` is optional because guests have none, and `resume` does not check it (`api/ws.py`
+    `_find_seat`). `last_seq` is read by nothing; it stays with a default so adding a replay buffer
+    later changes no frame.
     """
     player_id: str = Field(..., min_length=1, max_length=36, description="Seat handed out by room_joined; picked limit")
     token: str | None = Field(None, max_length=2048, description="Auth0 token of that seat. Unused until F6 — a guest has none")
@@ -58,7 +44,7 @@ class SetSettingsPayload(BaseModel):
 
 
 class StartGamePayload(BaseModel):
-    """start_game is {} - the command carries nothing, #L104."""
+    """start_game is {}; the command carries nothing."""
 
 
 class SubmitGuessPayload(BaseModel):
@@ -67,26 +53,21 @@ class SubmitGuessPayload(BaseModel):
 
 
 class NextRoundPayload(BaseModel):
-    """next_round is {} - #L106."""
+    """next_round is {}."""
 
 
 class RestartGamePayload(BaseModel):
-    """restart_game is {} - and it is NOT in the roadmap's command table (#L98-109).
-
-    The behaviour is mandated twice over though: #L221 ("`restart_game` also lands here ... `Guessbnb.docx`
-    requires it") and the docx's *"Po ukončení hry má Host možnost spustit hru znovu"*. A transition with no
-    way to ask for it is not a feature, so the frame exists with the same empty payload as `next_round`,
-    which is its closest neighbour in every other respect. Noted here rather than slipped in, because the
-    wire table is the contract and this line is a line the table does not have.
+    """restart_game is {}. The brief requires a restart and the roadmap's command table never listed
+    one, so the frame exists here, modelled on `next_round`.
     """
 
 
 class LeaveRoomPayload(BaseModel):
-    """leave_room is {} - #L107."""
+    """leave_room is {}."""
 
 
 class CloseRoomPayload(BaseModel):
-    """close_room is {} - #L108."""
+    """close_room is {}."""
 
 
 class TokenRefreshPayload(BaseModel):
@@ -105,7 +86,7 @@ class YouPayload(BaseModel):
 
 class RoomJoinedPayload(BaseModel):
     you: YouPayload = Field(..., description="Who the server thinks you are")
-    room_state: dict = Field(..., description="Snapshot of the room - built field by field, never vars(room), see Q-005")
+    room_state: dict = Field(..., description="The room as a client may see it: assembled field by field, never a dump of server state")
 
 
 class LobbyUpdatedPayload(BaseModel):
@@ -132,8 +113,8 @@ class GuessAckPayload(BaseModel):
 
 
 class GuessCountPayload(BaseModel):
-    n: int = Field(..., ge=0, le=MAX_PLAYERS, description="Guesses in, values never sent (#L127)")
-    of: int = Field(..., ge=1, le=MAX_PLAYERS, description="Whose turn the round still waits for - meaning unsettled, Q-011b")
+    n: int = Field(..., ge=0, le=MAX_PLAYERS, description="Guesses received; the values themselves are never sent")
+    of: int = Field(..., ge=1, le=MAX_PLAYERS, description="Seated players the round is still waiting on")
 
 
 class RoundEndedPayload(BaseModel):
@@ -149,7 +130,7 @@ class GameFinishedPayload(BaseModel):
 
 
 class PlayerPayload(BaseModel):
-    """player_joined / player_left / player_reconnected all carry the same thing, #L123."""
+    """player_joined, player_left and player_reconnected all carry the same thing."""
     player_id: str = Field(..., min_length=1, max_length=36, description="Who")
     display_name: str = Field(..., min_length=1, max_length=USERNAME_MAX, description="As they showed themselves")
 
@@ -230,9 +211,7 @@ class CmdTokenRefresh(BaseModel):
 
 
 class CmdRestartGame(BaseModel):
-    """`restart_game` is {} — host, `GAME_OVER` (#L221). F5/5 put this class in the union; the payload
-    it carries has been written since F5/2 and nothing could reach it, which is how a transition with no
-    door onto the wire stays invisible: every unit test of `_restart_game` was green."""
+    """`restart_game` — host only, `GAME_OVER` only."""
     t: Literal["restart_game"] = "restart_game"
     seq: int = Field(..., ge=0, description="Client counter")
     data: RestartGamePayload = RestartGamePayload()
@@ -340,9 +319,8 @@ _COMMANDS = TypeAdapter(Command)
 
 
 def decode_command(raw: str) -> Command | EvtError:
-    """Frame -> command, or an error event if the frame is not one of ours.
-
-    Never raises: a socket that cannot parse what it received has to answer, not die.
+    """Frame -> command, or an error event. Never raises: a socket that cannot parse must answer,
+    not die.
     """
     try:
         return _COMMANDS.validate_json(raw)
@@ -353,5 +331,5 @@ def decode_command(raw: str) -> Command | EvtError:
 
 
 def encode(message: Command | Event) -> str:
-    """Command or event -> frame. Times are epoch ms integers, #L94."""
+    """Command or event -> frame. Times are epoch-millisecond integers."""
     return message.model_dump_json()

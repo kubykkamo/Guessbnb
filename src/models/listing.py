@@ -1,11 +1,7 @@
-"""LISTINGS table — one row per place the game can show.
+"""LISTINGS table — one row per place the game can show. Nothing in `src/` inserts one.
 
-Field descriptions are English because they are not comments: pydantic publishes them as the OpenAPI
-schema, so a marker opening `/docs` reads them. The rest of the project is English for the same reason.
-
-The write path is `scripts/seed.py` for a fresh clone and an out-of-repository ETL for the development
-database; nothing in `src/` inserts a listing, which is why this module has no `create_listing` beside it
-(see `repositories/listing_repository.py` for that story).
+The field descriptions are published in the OpenAPI schema, so they are user-facing text rather than
+comments.
 """
 
 from pydantic import BaseModel, Field

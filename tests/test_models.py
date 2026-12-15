@@ -1,16 +1,11 @@
 """`ListingPublic` — the redaction boundary, checked at the model rather than on the wire.
 
-Two things, because they are two different mistakes:
+Coordinates are rounded to 3 decimals (~110 m): a precise pin lets a player read the price off the
+street. The rounding lives in the model, where every path out of the database has to pass, not in a
+client; `maxZoom: 15` in screens.js is the same decision made geometrically.
 
-1. **Coordinates are rounded to 3 decimals** (~110 m). A precise pin would let a player zoom to the
-   front door and read the price off the street, so the rounding is part of the price-leak wall, not
-   a display preference — and it belongs in the model, where every path out of the database has to
-   pass, rather than in whatever client happens to be drawing the map. `maxZoom: 15` in screens.js is
-   the same decision made geometrically.
-2. **`price` cannot survive a conversion**, whether the public model was built by hand or validated
-   out of a full `Listing`. `test_no_price_leak.py` is the end-to-end version of this claim, walking
-   the actual `round_started` frame against a key whitelist; this is the unit version, and it is the
-   one that says which of the two directions broke.
+`price` must not survive conversion in either direction — a public model built by hand, or validated out
+of a full `Listing`. `test_no_price_leak.py` is the end-to-end version; this says which direction broke.
 """
 
 from src.models import Listing, ListingPublic

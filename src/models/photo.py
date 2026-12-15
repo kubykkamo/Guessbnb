@@ -1,7 +1,5 @@
-"""PHOTOS table — a URL and an order. The bytes live in object storage, never here.
-
-`display_order` is what makes one of the three pictures the cover, which is why the draw returns
-`(Listing, [Photo])` pairs rather than a flat list of URLs: dropping to URLs loses the cover.
+"""PHOTOS table — a URL and an order; the bytes live in object storage. `display_order` marks which
+picture is the cover, so a draw that keeps only URLs loses it.
 """
 
 from pydantic import BaseModel, Field

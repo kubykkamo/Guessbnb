@@ -52,25 +52,15 @@ async def delete_user(conn: aiosqlite.Connection, user_id: int) -> bool:
 
 
 async def add_global_score(conn: aiosqlite.Connection, user_id: int, points: int) -> int:
-    """`UPDATE users SET global_score = global_score + ?` — #L221's sentence, word for word.
+    """Add to an account's total. The addition happens in the database, never as a read-modify-write:
+    two rooms finishing in the same second would each read the old total and one game would vanish.
 
-    Not a read-modify-write (`SELECT` the row, add in Python, write the model back), which is what this
-    exists to avoid: two rooms finishing in the same second would each read the old total, each write
-    old + their own game, and one game would vanish. The addition happens in the database, so it cannot
-    be interleaved with anybody else's. That sentence is the reason there is no `update_user` in this
-    module — there was one, it had no callers, and its `UPDATE` listed three columns while silently
-    omitting `password_hash`, so the day someone did call it it would have quietly reset an account's
-    ability to log in. A function with no caller and a footgun in it is deleted, not documented.
+    This does not commit. `game_result_repository.record_game` owns the commit, so a game is never
+    counted without its rows.
 
-    **This function does not commit,** which is the one exception to this module's opening line and is
-    #L221's other sentence — `record_results` "writes multiple queries in a single commit". A bump that
-    committed on its own would let a game be half-written and already counted: rows in `game_result`
-    without the score they stand for. The caller owns the commit (`game_result_repository.record_game`),
-    and the gate in front of it is what makes re-running the whole thing safe.
-
-    Returns `rowcount` rather than the new total: 0 means the account stopped existing between the
-    insert and here, which `foreign_keys=ON` makes about as unlikely as it sounds, and is worth being
-    able to see rather than having to infer from a leaderboard that looks short.
+    Returns `rowcount`, where 0 means the account stopped existing. There is deliberately no whole-row
+    update in this module: an `UPDATE` that lists some columns and not `password_hash` quietly logs an
+    account out.
     """
     cursor = await conn.execute(
         "UPDATE users SET global_score = global_score + ? WHERE id = ?", (points, user_id))

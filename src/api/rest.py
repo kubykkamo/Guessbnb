@@ -1,19 +1,11 @@
-"""The read-only REST half. #L219 names `src/api/rest.py` as F5's, for one endpoint.
+"""The REST half: three endpoints, one query each, no auth on the public one.
 
-Why a file of its own when `main.py` already answers `/healthz` and `/api/cities`: the entry point ends
-with the static-files mounts, and they have to stay LAST in that module or `/` swallows every route
-registered after it. An endpoint that queries a table does not belong above them by accident, and
-`include_router` before the mounts is the one line that makes the ordering explicit instead of inherited.
+Its own file because `main.py` ends with the static-files mount, which has to stay last or `/` swallows
+every route registered after it; `include_router` before the mounts makes that ordering explicit.
 
-One endpoint, one query each, no auth — which is not an oversight but the shape the assignment asks for:
-*"Každý hráč si může zobrazit globální žebříček"*, and #L297 reads *"přepočítá jejich umístění"* as the
-ordering BEING the ranking. No rank column, no re-ranking when a newcomer arrives, nothing to keep in
-step. The sort is the feature.
-
-No `auth0_id` and no `id` either. `list_users` is the repository's own read and returns `User` models, so
-the shape into `{username, global_score}` happens here: a public list of strangers is not a place to
-publish the subject claim that keys their account, and #L256 is already uneasy about what this endpoint
-shows.
+The leaderboard has no rank column and no re-ranking — the ordering returned IS the ranking. Rows are
+shaped to `{username, global_score}` here: a public list of strangers is not where an account's subject
+claim belongs.
 """
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -71,15 +63,9 @@ async def get_leaderboard(request: Request,
                                              description="How many top accounts to return")) -> dict:
     """The global leaderboard: cumulative points, best first, accounts only.
 
-    Guests are absent because they have no `users` row, which is #L223's "a host without `auth0_id`
-    doesn't get persisted to the DB" showing up as a hole in the list rather than as a row of `None`s —
-    the reason is the same fact, seen from the other end.
-
-    Ties are not broken. `idx_users_score` is `(global_score DESC)` and the `SELECT` adds no second key,
-    so two accounts on 100 come back in an order nothing specifies. `Room._standings()` makes the same
-    admission about seat order ("the roadmap does not pick a tiebreak") rather than inventing a rule, and
-    a leaderboard has the same excuse in stronger form: every candidate tiebreak — who registered first,
-    who scored first — is a policy decision nobody asked for.
+    Guests are absent because they have no `users` row. Ties are unordered: the index is
+    `(global_score DESC)` and the query adds no second key, and every candidate tiebreak — who
+    registered first, who scored first — is a rule nobody asked for.
     """
     players = await user_repository.list_users(request.app.state.conn, limit=limit, offset=0)
     return {"leaderboard": [{"username": u.username, "global_score": u.global_score}

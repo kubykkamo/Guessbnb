@@ -1,23 +1,9 @@
-"""DDL according to the ERD (docs/ERD.drawio). Runs in db.connect().
+"""The DDL, run by `db.connect()`. Every table is CREATE TABLE IF NOT EXISTS, so a new column does
+not reach an existing database on its own.
 
-An added column does not get into an already existing database by itself - every
-table here is only CREATE TABLE IF NOT EXISTS, so it does not reach the half-done
-schema, and an INSERT into the new column then hits "table listings has no column
-named ...".
-
-A column that has the same value for all existing rows is enough to add by hand
-once - for `country` it ran like this:
-
-    ALTER TABLE listings ADD COLUMN country TEXT NOT NULL DEFAULT 'Czechia';
-
-SQLite allows NOT NULL on an added column only with a default value - and that one
-gets filled into the existing rows immediately, so no UPDATE is needed. The result
-differs from a freshly created DB only decoratively: the column is only at the end
-and carries that DEFAULT. Nothing speaks against it, the model and the scraper both
-give `country` always.
-
-Everything else (renaming, type, CHECK) cannot be done this way - delete
-data/guessbnb.db and run the scraper again; README's command table has the delete-and-reseed line.
+A column with one value for all existing rows can be added by hand — SQLite requires a default, and
+fills it into the rows: `ALTER TABLE listings ADD COLUMN country TEXT NOT NULL DEFAULT 'Czechia';`
+Anything else (rename, type, CHECK) means deleting `data/guessbnb.db` and reseeding.
 """
 
 SCHEMA = """
