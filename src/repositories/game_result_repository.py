@@ -10,6 +10,7 @@ all-guest game costs zero statements.
 import aiosqlite
 
 from src.repositories import user_repository
+from src.repositories.db import write_lock
 
 _COLUMNS = "(?, ?, ?, ?, ?, ?, ?)"          # room_code, game_no, user_id, display_name, score, city, rounds
 
@@ -60,31 +61,36 @@ async def record_game(conn: aiosqlite.Connection, *, room_code: str, game_no: in
     if not rows:
         return 0                                    # a guest-only game issues zero statements
 
-    gate = await conn.execute(
-        "SELECT 1 FROM game_result WHERE room_code = ? AND game_no = ? LIMIT 1", (room_code, game_no))
-    if await gate.fetchone() is not None:
-        return 0                                    # already written; changing nothing IS the feature
+    # From the gate to the commit, one writer at a time on this connection: the gate is only a
+    # promise while nothing can commit underneath it, and `add_global_score` must not be separable
+    # from the rows it stands for.
+    async with write_lock(conn):
+        gate = await conn.execute(
+            "SELECT 1 FROM game_result WHERE room_code = ? AND game_no = ? LIMIT 1",
+            (room_code, game_no))
+        if await gate.fetchone() is not None:
+            return 0                            # already written; changing nothing IS the feature
 
-    args: list = []
-    for row in rows:
-        score = row["score"]
-        if not isinstance(score, int):
-            # `#L223: global_score is an exact sum of round points (integer, no drift)`. SQLite would
-            # store a float in an INTEGER column without complaining, and the drift would arrive later,
-            # as a leaderboard nobody can explain — so refuse here, where the name of the culprit is
-            # still on the screen. `points()` returns int today; this is the tripwire for whoever
-            # changes it.
-            raise TypeError(f"score for {row.get('display_name')} is {type(score).__name__}, "
-                            f"not int: {score!r}")
-        args.extend((room_code, game_no, row["user_id"], row["display_name"], score, city, rounds))
+        args: list = []
+        for row in rows:
+            score = row["score"]
+            if not isinstance(score, int):
+                # `#L223: global_score is an exact sum of round points (integer, no drift)`. SQLite would
+                # store a float in an INTEGER column without complaining, and the drift would arrive
+                # later, as a leaderboard nobody can explain — so refuse here, where the name of the
+                # culprit is still on the screen. `points()` returns int today; this is the tripwire for
+                # whoever changes it.
+                raise TypeError(f"score for {row.get('display_name')} is {type(score).__name__}, "
+                                f"not int: {score!r}")
+            args.extend((room_code, game_no, row["user_id"], row["display_name"], score, city, rounds))
 
-    await conn.execute(
-        "INSERT OR IGNORE INTO game_result"
-        " (room_code, game_no, user_id, display_name, score, city, rounds)"
-        " VALUES " + ", ".join([_COLUMNS] * len(rows)), args)
+        await conn.execute(
+            "INSERT OR IGNORE INTO game_result"
+            " (room_code, game_no, user_id, display_name, score, city, rounds)"
+            " VALUES " + ", ".join([_COLUMNS] * len(rows)), args)
 
-    for row in rows:
-        await user_repository.add_global_score(conn, row["user_id"], row["score"])
+        for row in rows:
+            await user_repository.add_global_score(conn, row["user_id"], row["score"])
 
-    await conn.commit()                        # one commit, so a half-written game is not a state
-    return len(rows)
+        await conn.commit()                     # one commit, so a half-written game is not a state
+        return len(rows)

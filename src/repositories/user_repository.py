@@ -1,27 +1,32 @@
-"""CRUD for the users table. Every write ends with commit(), nothing more."""
+"""CRUD for the users table. Every write ends with commit(), nothing more — and every `commit()` is
+taken under `db.write_lock(conn)`, because one connection is shared for the whole process and a commit
+here would otherwise persist whatever another repository had half-written on the same connection."""
 
 import aiosqlite
 
 from src.models import User, UserCreate
+from src.repositories.db import write_lock
 
 
 async def create_user(conn: aiosqlite.Connection, data: UserCreate) -> User:
-    cursor = await conn.execute(
-        "INSERT INTO users (auth0_id, username) VALUES (?, ?)",
-        (data.auth0_id, data.username),
-    )
-    await conn.commit()
-    return await get_user(conn, cursor.lastrowid)
+    async with write_lock(conn):
+        cursor = await conn.execute(
+            "INSERT INTO users (auth0_id, username) VALUES (?, ?)",
+            (data.auth0_id, data.username),
+        )
+        await conn.commit()
+        return await get_user(conn, cursor.lastrowid)
 
 
 async def create_account(conn, *, auth0_id: str, username: str, password_hash: str) -> User:
     """Registration writes all three identity columns at once; a row without a hash cannot log in."""
-    cursor = await conn.execute(
-        "INSERT INTO users (auth0_id, username, password_hash) VALUES (?, ?, ?)",
-        (auth0_id, username, password_hash),
-    )
-    await conn.commit()
-    return await get_user(conn, cursor.lastrowid)
+    async with write_lock(conn):
+        cursor = await conn.execute(
+            "INSERT INTO users (auth0_id, username, password_hash) VALUES (?, ?, ?)",
+            (auth0_id, username, password_hash),
+        )
+        await conn.commit()
+        return await get_user(conn, cursor.lastrowid)
 
 
 async def get_user_by_username(conn: aiosqlite.Connection, username: str) -> User | None:
@@ -46,9 +51,10 @@ async def list_users(conn: aiosqlite.Connection, limit: int = 100, offset: int =
 
 
 async def delete_user(conn: aiosqlite.Connection, user_id: int) -> bool:
-    cursor = await conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
-    await conn.commit()
-    return cursor.rowcount > 0
+    async with write_lock(conn):
+        cursor = await conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        await conn.commit()
+        return cursor.rowcount > 0
 
 
 async def add_global_score(conn: aiosqlite.Connection, user_id: int, points: int) -> int:
