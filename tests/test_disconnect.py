@@ -32,7 +32,7 @@ from tests.conftest import FakeClock, StubActor, Tap
 from tests.test_game_flow import first_round, press_on
 from tests.wsclient import assert_no_price_leak
 from tests.wsclient import connect as ws_connect      # `connect` here means the socket
-from tests.wsclient import join_room, recv, send
+from tests.wsclient import join_room, recv, recv_closed, send
 
 
 async def drain(ws, seconds: float = 1.0) -> list[dict]:
@@ -440,3 +440,65 @@ async def test_a_player_who_returns_to_a_finished_game_sees_the_results(live):
         assert again["t"] == "game_finished", f"a finished room handed nothing back: {again['data']}"
         assert tap.seen[0]["data"]["room_state"]["phase"] == "GAME_OVER", tap.seen[0]["data"]
         assert again["data"]["standings"] == finished["standings"], "the table changed after it ended"
+
+
+async def test_a_host_who_leaves_cannot_start_the_game(live):
+    """#L223's hostless rule, on the wire. This is the end-to-end half of `test_state.py:424`'s pair.
+
+    `state.py` strips the crown only when `PeerLeft` arrives saying the departure was deliberate, and
+    the one thing that says so is the `leave_room` arm of the endpoint. The state-level test passes
+    that flag by hand, so it stayed green the whole time the wire was dropping it — which is the
+    lesson #L223's own card already wrote down about `RestartGame` being unit-tested for three phases
+    it could not reach (`protocol.py` still admits it): a unit test that constructs the flag proves
+    the switch works and nothing about whether anyone ever presses it.
+
+    `resume` is the only way to observe this. A player who has left holds no socket and so cannot act,
+    which makes the crown invisible — until F4 gave that exact seat a way back. So the assertion is
+    made from the leaving player's OWN seat, reattached on a fresh socket: press leave, come back, and
+    the room must no longer take orders from you.
+
+    It stays in LOBBY on purpose. `set_settings` is host-only and asks nothing of the database, so
+    unlike the F3 tests above this one runs at full strength on a fresh clone with an empty `data/`.
+    A second player stays connected throughout, because "hostless" and "nobody left" are different
+    claims and this is only the first one — a room whose last player dropped would be reaped and would
+    answer `NOT_SEATED`, which this test must not be able to pass by accident.
+    """
+    async with ws_connect(live) as stay_ws:
+        async with ws_connect(live) as host_ws:
+            host = Tap(host_ws)
+            code, host_id = await open_room(host_ws, host)
+            await join_room(stay_ws, code, "stays behind")
+
+            # The crown has to be real BEFORE the leave, or a `NOT_HOST` afterwards proves nothing —
+            # it is exactly what a room would answer for a player who was never host at all. The drain
+            # is what makes that check mean anything: `player_joined` and whatever else the join
+            # broadcasts are still in flight, and a `lobby_updated` read from THAT would look exactly
+            # like a host command having worked.
+            await host.until("player_joined")
+            await drain(host_ws)
+            await send(host_ws, "set_settings", city="Prague", rounds=3)
+            await host.until("lobby_updated")
+
+            await send(host_ws, "leave_room")
+            await recv_closed(host_ws)                     # a leave hangs up, code 1000
+
+        async with ws_connect(live) as back_ws:
+            back = Tap(back_ws)
+            await send(back_ws, "resume", player_id=host_id)
+            answered = await back.until("room_joined")
+            assert answered["data"]["room_state"]["code"] == code, "resumed into the wrong room"
+
+            # Same trap, other end: a reconnect announces itself, and `PeerReconnected` answers with
+            # `player_reconnected` plus a CORRECTIVE `lobby_updated` (state.py: the roster every client
+            # holds still says this seat is disconnected). That frame is about the return, not about
+            # the command sent next, so it has to be gone before the answer below can be attributed.
+            await back.until("player_reconnected")
+            await drain(back_ws)
+
+            await send(back_ws, "set_settings", city="Berlin", rounds=3)
+            answer = await back.until("error", "lobby_updated")
+            assert answer["t"] == "error", (
+                "the host who left is still host: set_settings was accepted, so close_room, "
+                f"restart_game and next_round are too ({answer['t']} came back instead)")
+            assert answer["data"]["code"] == "NOT_HOST", (
+                f"a departure that was asked for answered {answer['data']['code']}, not NOT_HOST")

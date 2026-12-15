@@ -3,5 +3,7 @@
 pydantic>=2,<3
 aiosqlite>=0.20
 fastapi>=0.115
-uvicorn>=0.30
+uvicorn[standard]>=0.30   # the `standard` extra is what brings `websockets`: bare uvicorn serves /healthz
+                          # and then refuses every /ws upgrade, and it only looks fine in development
+                          # because requirements-dev.txt happens to install websockets anyway
 PyJWT>=2.8        # HS256 only; the [crypto] extra belonged to the provider this project dropped

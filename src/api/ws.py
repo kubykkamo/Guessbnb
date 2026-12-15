@@ -26,13 +26,15 @@ Still absent, each owed to a step that is named rather than guessed at:
     it: #L214 wants the round to evaluate "with a ghost seat in the roster", so a ghost keeps its
     seat, keeps scoring 0 for the rounds it misses and appears in the results. MAX_PLAYERS counts
     *connected* players (#L351), which is what stops those ghosts locking the room against joins.
-  * 4003 is wired and correct but unreachable in F2 — no F2 command leaves LOBBY. Proven at
-    Room level until F3, per the 4003 paradox in f2_steps.md step 6.
+  * 4003 (joining a room that is already running) was the paradox of F2: the guard shipped a phase
+    before any command could leave LOBBY, so no socket could ever reach it and it was provable only
+    at Room level. F3 removed the unreachability by adding `start_game`, and both ways of proving it
+    now exist — `force_phase` for the in-process socket, a real second joiner on `live`.
 """
 
 import asyncio
+import logging
 import secrets
-import traceback
 import uuid
 
 from src.game.room import RoomActor, SystemClock
@@ -61,10 +63,14 @@ from src.repositories import game_result_repository
 
 router = APIRouter()
 
+# One logger for the whole endpoint, on the root uvicorn tree so it inherits the handler and the
+# level the process was started with. `print` was the previous habit and it cost more than it look:
+# six bare prints, three of them prefixed `[ws] ` and three not, and no way to raise the level for
+# one connection or silence the chatty ones. Nothing else in src/ logs, so this is the pattern.
+log = logging.getLogger("guessbnb.ws")
+
 _CODE_RETRIES = 10    # picked. 32^6 codes makes exhaustion unreachable; the bound only
                       # stops the loop hanging if the registry is ever wrong.
-
-
 
 
 # --- pure helpers: module level on purpose, so step 4's room task and step 6's tests can
@@ -72,16 +78,16 @@ _CODE_RETRIES = 10    # picked. 32^6 codes makes exhaustion unreachable; the bou
 # -------------------------------------------------------------------------------------
 
 
-
-
-
 def _new_code(rooms: dict) -> str | None:
     """A free room code, retried on collision. CODE_ALPHABET says nothing about
-    collisions (Q-010), so the retry is ours. Takes the registry, so `in` is a key test."""
+    collisions (Q-010), so the retry is ours. Takes the registry, so `in` is a key test.
+
+    Nothing is printed here: this used to `print(code)` on every create_room, which put every
+    room code in the server's stdout — a code is the whole of a room's unauthenticated address.
+    """
     for _ in range(_CODE_RETRIES):
         code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(ROOM_CODE_LENGTH))
         if code not in rooms:
-            print(code)
             return code
     return None
 
@@ -307,7 +313,12 @@ def _wire(app, room, event):            # state.py event -> wire model, the #L24
                             for p in event.photos],  # display_order is what says which is the cover
                     deadline_ms=event.deadline_ms))
         case _ as unknown:
-            print(f"[ws] unmapped event: {type(unknown).__name__}")
+            # Loud on purpose. `publish` skips a None from here, so a renamed or newly added event
+            # does not crash anything — the frame quietly stops existing and the client never learns.
+            # That is the failure mode this branch is for, and a print at default log level is how it
+            # stayed invisible.
+            log.error("unmapped event %s — the frame was dropped and no client will see it",
+                      type(unknown).__name__)
             return None
 
 def _rehydrate(app, room: Room) -> list:
@@ -415,7 +426,9 @@ async def read(ws: WebSocket, connection: dict) -> None:
 
     while True:
         raw = await ws.receive_text()
-        print("<<", raw)                          # socket bugs are ordering bugs
+        # Debug level, not a print: socket bugs are ordering bugs, so seeing the raw frame is worth
+        # having — and these frames carry what the players typed. `--log-level debug` turns it on.
+        log.debug("<< %s", raw)
         match decode_command(raw):
 
             # too broken to route. Answer and stay open — decode never raises.
@@ -466,10 +479,11 @@ async def read(ws: WebSocket, connection: dict) -> None:
                 elif (target := ws.app.state.rooms.get(d.code)) is None:
                     q.put_nowait(_refuse("NO_ROOM", f"no room {d.code}"))
                 elif target.phase is not Phase.LOBBY:        # #L100: anyone, phase == LOBBY
-                    # accept, then hang up with a reason — the only way to tell a client WHY,
-                    # since a WebSocket has no status codes. Wired and correct, but unreachable
-                    # in F2: no F2 command leaves LOBBY, so nothing can be proven here until F3
-                    # makes the phase reachable. The 4003 paradox, f2_steps.md step 6.
+                    # accept, then hang up with a reason — a WebSocket has no status codes, so the
+                    # close reason is the only channel that can say WHY. Written in F2 a phase before
+                    # anything could leave LOBBY, which made it untestable over a socket rather than
+                    # wrong; `start_game` is what made it reachable, and
+                    # test_ws_lobby.py::test_joining_a_running_room_is_refused_with_4003 is the proof.
                     await ws.close(code=4003, reason="room already running")
                     q.put_nowait(None)
                     return
@@ -528,19 +542,26 @@ async def read(ws: WebSocket, connection: dict) -> None:
                 # the timer it is only ever a SHORTENING: the reveal deadline already exists (step 3),
                 # this hands over and the new RoundStarted re-arms the one handle.
 
-            case CmdLeaveRoom(data=d):
+            case CmdLeaveRoom():
                 if room is None:
                     q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
                 else:
                     ws.app.state.bus.unregister(room.room_code, me.player_id)
-                    # ignored if the room is already closed — there is nobody left to tell
-                    _send_to_room(ws, room, PeerLeft(player_id=me.player_id))
-
-                    
+                    # `deliberate=True` is the whole of #L223's hostless rule: pressing leave is the
+                    # player saying they stop being in it, so state.py strips the crown. The endpoint's
+                    # finally below sends a second PeerLeft WITHOUT it (a dropped socket keeps the
+                    # crown, because F4 gives that player grace seconds to `resume` back into the seat),
+                    # and state.py makes that second one silent. Without this flag the only difference
+                    # between a tab closing and a host leaving is invisible, and a host who left keeps
+                    # next_round/close_room/restart_game forever — which is why the unit test at
+                    # test_state.py:424 stays green while the wire was wrong. See
+                    # test_a_host_who_leaves_cannot_start_the_game in test_disconnect.py, which is the
+                    # end-to-end half of that pair.
+                    _send_to_room(ws, room, PeerLeft(player_id=me.player_id, deliberate=True))
                     await ws.close(code=1000, reason="left room")
                     q.put_nowait(None)
                     return
-            case CmdCloseRoom(data=d):
+            case CmdCloseRoom():
                 if room is None:
                     q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
                 elif not me.is_host:
@@ -641,7 +662,7 @@ async def read(ws: WebSocket, connection: dict) -> None:
             # frame the room answers with is the `lobby_updated` the transition already emits — which is
             # what makes this the cheapest command in the file, and the reason it stayed unwired for three
             # phases while its state half was fully tested.
-            case CmdRestartGame(data=d):
+            case CmdRestartGame():
                 if room is None:
                     q.put_nowait(_refuse("NOT_SEATED", "Not in a room."))
                 elif not _send_to_room(ws, room, RestartGame(player_id=me.player_id)):
@@ -694,7 +715,7 @@ async def _persist_results(app, room: Room, standings: list[dict]) -> bool:
 
     Every exception is swallowed on purpose and turned into False. The alternative is one bad row taking
     the room task down with it, and a dead actor is a room that hangs rather than a room that lost its
-    paperwork. The traceback still goes to stdout, because a silent False is a bug report nobody can read.
+    paperwork. The traceback is still logged, because a silent False is a bug report nobody can read.
     """
     rows = []
     for row in standings:
@@ -705,10 +726,12 @@ async def _persist_results(app, room: Room, standings: list[dict]) -> bool:
             app.state.conn, room_code=room.room_code, game_no=room.game_no, standings=rows,
             city=room.city, rounds=room.rounds_total)
     except Exception:
-        traceback.print_exc()
-        print(f"[ws] game {room.room_code}#{room.game_no} NOT persisted — see the traceback above")
+        # `log.exception` keeps the traceback AND names the game, which `traceback.print_exc()` plus a
+        # separate print did not: the reader had the stack and the fact in two places, on stdout, with
+        # nothing tying one to the other when several rooms finished at once.
+        log.exception("game %s#%s NOT persisted", room.room_code, room.game_no)
         return False
-    print(f"[ws] game {room.room_code}#{room.game_no} persisted: {written} account row(s)")
+    log.info("game %s#%s persisted: %d account row(s)", room.room_code, room.game_no, written)
     return True
 
 
@@ -759,7 +782,7 @@ async def ws_endpoint(ws: WebSocket) -> None:
     write_task = asyncio.create_task( write(ws, connection))
     read_task = asyncio.create_task(read(ws, connection))
     try:
-        # f2_steps.md #L131 spells this as gather(read(), write()), and #L48's ban is on
+        # The F2 sketch spelled this as gather(read(), write()), and #L48's ban is on
         # gathering ACROSS GAME LOGIC — these are still the two halves of one connection. But
         # gather waits for both, and both never finish: it does not cancel a sibling, so a dead
         # read left write() parked on queue.get() holding a dead socket. wait(FIRST_COMPLETED)
@@ -776,7 +799,7 @@ async def ws_endpoint(ws: WebSocket) -> None:
         # happily as for a vanished tab. What this arm adds is only the distinction: the player
         # left without saying so, so the roster keeps them with connected=False (#L73) and the
         # round stops waiting on them — while a leave_room drops them out of the bus entirely.
-        print("[ws] socket gone, seat", connection["player_id"] or "-")
+        log.debug("socket gone, seat %s", connection["player_id"] or "-")
 
     finally:
         write_task.cancel()

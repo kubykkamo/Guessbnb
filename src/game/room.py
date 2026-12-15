@@ -17,10 +17,15 @@ anything except who is still connected.
 
 import time
 import asyncio
-import traceback
+import logging
 
 from src.config import ROOM_GRACE_SECONDS, ROOM_SWEEP_SECONDS
 from src.game.state import DeadlineReached, GameFinished, Room, RoundEnded, RoundStarted
+
+# See api/ws.py for why this is a logger and not a print. The two `except Exception` arms below are
+# the reason it matters most here: both exist so one bad command cannot kill a room, and a room that
+# swallows its own death is exactly the bug that looks like a hang rather than a crash.
+log = logging.getLogger("guessbnb.room")
 
 
 class SystemClock:
@@ -70,7 +75,13 @@ class RoomActor:
                 self._sync_timer(events)
                 await self.emit(cmd, events)
             except Exception:                 # the actor must outlive any one command
-                traceback.print_exc()         # a dead task is a room that hangs, not an error
+                # A dead task is a room that hangs, not a room that errors — and a client sees no
+                # difference, which is why this arm must never raise itself. The room code is read
+                # with getattr for exactly that reason: `self.room.room_code` blew up on
+                # test_room.py's duck-typed FakeRoom and took the actor down with the report still
+                # unsent — the failure this handler exists to survive, caused by the reporting.
+                log.exception("room %s dropped %s",
+                              getattr(self.room, "room_code", "<unnamed>"), type(cmd).__name__)
 
     def _sync_timer(self, events: list) -> None:
         """Bring the deadline handle in step with what the room just did (step 3).
@@ -162,7 +173,7 @@ class RoomSupervisor:
             try:
                 self.sweep_once()
             except Exception:                 # a supervisor that dies is a room leak, silently
-                traceback.print_exc()         # — the same rule RoomActor._drain follows
+                log.exception("room sweep failed — rooms may be surviving their grace window")
 
     def sweep_once(self) -> list[str]:
         """One pass over the live actors; returns what it reaped.
