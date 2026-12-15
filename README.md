@@ -60,8 +60,8 @@ python -m pytest -q
 
 | Checkout | Result |
 |---|---|
-| Seeded | **144 passed** |
-| Fresh clone, unseeded | **136 passed, 8 skipped** |
+| Seeded | **145 passed** |
+| Fresh clone, unseeded | **137 passed, 8 skipped** |
 
 The eight skips are in `tests/test_game_flow.py`: those tests draw three listings from one city, and an empty database cannot supply them, so each skips with the server's own `NOT_ENOUGH_LISTINGS` message.
 

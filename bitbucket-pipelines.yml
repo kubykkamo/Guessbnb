@@ -9,5 +9,6 @@ pipelines:
         script:
           - apt-get update && apt-get install -y --no-install-recommends nodejs
           - pip install -r requirements-dev.txt
+          - python scripts/seed.py     # unseeded, the 8 live game tests skip and the run means nothing
           - pytest -q
           - for f in src/static/js/*.js; do node --check "$f" || exit 1; done

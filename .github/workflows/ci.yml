@@ -18,6 +18,12 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
+      # Unseeded, the eight `live` game tests skip on NOT_ENOUGH_LISTINGS and CI reports green while
+      # the multiplayer and reconnect paths never ran. Seed, then test. README's "144 passed" is the
+      # seeded row of its own table.
+      - name: Seed the database
+        run: python scripts/seed.py
+
       - name: Run pytest
         run: pytest -q
 

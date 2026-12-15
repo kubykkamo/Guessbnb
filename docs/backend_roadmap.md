@@ -479,7 +479,7 @@ scaffolding written for whoever was building — one step, one new idea, one com
 contradicted the tree they described rather than merely duplicating it:
 
 - `development_history.md` marked **F2, F3, F5 and F6 as not started**, recorded "Tests at `HEAD`:
-  16 passed" where the suite is 141, and every one of its links pointed into `docs/devlog/`, **which was
+  16 passed" where the suite is 145, and every one of its links pointed into `docs/devlog/`, **which was
   never tracked** — so the file was a contents page for a folder a reader could not open.
 - `f3_steps.md` claimed `ListingPublic` was missing and that nothing ever read a deadline, and left all
   four of F3's acceptance checkboxes empty three pages after the same file said the work was done.
@@ -527,7 +527,7 @@ Read the line, then read this. Line numbers are of THIS file, as of this section
 - **`README.md`** — install, seed, run, test, Docker, the differences from the brief, and the limitations.
 - **`scripts/seed.py`** — 12 synthetic listings per city. A cloned repository had no `data/`, so the app
   booted against an empty database and every game refused with `NOT_ENOUGH_LISTINGS`; the suite noticed
-  only by skipping (`133 passed, 8 skipped` unseeded, `141 passed` seeded — the eight skip for a reason
+  only by skipping (`137 passed, 8 skipped` unseeded, `145 passed` seeded — the eight skip for a reason
   that names itself, and were never weakened to get there).
 - **`uvicorn[standard]`** in `requirements.txt`. Bare uvicorn answers `/healthz` and then refuses every
   `/ws` upgrade; it looked fine only because `requirements-dev.txt` happened to install `websockets`.
