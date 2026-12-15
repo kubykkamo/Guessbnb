@@ -1,6 +1,6 @@
 # Guessbnb — Backend Roadmap
 
-The journey from the current state (data layer + ETL only) to a running event-driven WebSocket backend. The phases are sequential, and each ends with something runnable and demonstrable. **Scope revised 2026-11-29 against `Guessbnb.docx` — see the *Scope cuts* section at the end of this file. Removals are annotated where they stand instead of being deleted, and nothing was inserted above that section, because this file is cited by line number from `src/game/protocol.py`, `src/api/ws.py`, `docs/f2_steps.md` and the devlog.** **Revised again 2026-12-08 — the last section, *Own login*, replaces Auth0 with accounts of our own making. Same discipline: every line it supersedes is annotated where it stands, and nothing was inserted above the sections that predate it.**
+The journey from the current state (data layer + ETL only) to a running event-driven WebSocket backend. The phases are sequential, and each ends with something runnable and demonstrable. **Scope revised 2026-11-29 against `Guessbnb.docx` — see the *Scope cuts* section at the end of this file. Removals are annotated where they stand instead of being deleted, and nothing was inserted above that section, because this file is cited by line number from `src/game/protocol.py`, `src/api/ws.py` and the `#L` citations throughout the code.** **Revised again 2026-12-08 — the *Own login* section replaces Auth0 with accounts of our own making. Same discipline: every line it supersedes is annotated where it stands, and nothing was inserted above the sections that predate it.** **2026-12-15: read the FINAL section, *What has changed since these cards were written*, before quoting any line above it against the shipped tree — several statements here predate the finished app, and the file is deliberately not edited in place because line numbers are load-bearing.**
 
 Context: requirements in `Guessbnb.docx`, architecture in `Component.drawio` and `Sequential.drawio` (both diagrams have the raw Mermaid source embedded in the `mermaidData` attribute), alongside `UseCase.drawio` for roles and `Informational.drawio` for screens.
 
@@ -193,12 +193,12 @@ The riskiest part right away, while it's cheap to rewrite. **No WebSockets.**
 *Demo:* two `websocat` windows see each other in the same lobby via room code.
 *Acceptance:* host sees `player_joined`, closing connection yields `player_left`; `set_settings` from host changes city and rounds; from non-host or from host in `ROUND_OPEN` returns `error` without crashing the game; joining an already running room gets `4003`.
 
-### F3 — orchestrated real-time game — **stepped out 2026-12-01 into [f3_steps.md](f3_steps.md)**
+### F3 — orchestrated real-time game — **stepped out 2026-12-01; the step card was retired 2026-12-15 (final section)**
 
 **Add:** `src/game/{room,selection}.py`, `src/models/listing_public.py`, `tests/test_game_flow.py`, `tests/test_no_price_leak.py` *(moved up from F4 — the first price crosses a socket in this phase, and `round_started.listing` is typed as a bare `dict` in `protocol.py`, which accepts anything)*
 **Change:** `src/repositories/listing_repository.py` (adding `draw_listings`, existing functions untouched) — **and `src/game/state.py`, added 2026-12-01, which this card never listed: the exact miss #L191 records for F2's `PeerLeft`.** F1's `Listing(id, city, price)` was enough to score a round and cannot feed `round_started`, whose payload is a whole listing plus its photos (#L118); `_open_round` was emitting a literal `[]` for the gallery. The room now holds `src.models.Listing` and `Drawn = (Listing, list[Photo])` travels from `selection.py` through `StartGame` into the event, so one pair becomes one round. Price stays in the state on purpose; `ListingPublic` strips it in `ws.py`.
 
-Actor loop with `loop.call_at` timer and `round_token` **TIMER DECIDED 2026-12-01: `loop.call_at`, broken out into [f3_steps.md](f3_steps.md). Nothing else may mint `DeadlineReached` — no `wait_for` in the room loop, because two mechanisms means two things minting it, which is the double-evaluation bug. #L52-61's sketch is superseded on that point only; its idea, a deadline that arrives as a message, is what F3 is built on, and `call_at` serves it better when `next_round` shortens a round. F1's same-millisecond acceptance bullet stays the net.**. `start_game` → `draw_listings`, `round_started` / `submit_guess` / `guess_count` / `round_ended`, `ListingPublic`.
+Actor loop with `loop.call_at` timer and `round_token` **TIMER DECIDED 2026-12-01: `loop.call_at`, argued on the F3 step card (retired 2026-12-15; the reasoning survives in `src/game/room.py`'s module docstring). Nothing else may mint `DeadlineReached` — no `wait_for` in the room loop, because two mechanisms means two things minting it, which is the double-evaluation bug. #L52-61's sketch is superseded on that point only; its idea, a deadline that arrives as a message, is what F3 is built on, and `call_at` serves it better when `next_round` shortens a round. F1's same-millisecond acceptance bullet stays the net.**. `start_game` → `draw_listings`, `round_started` / `submit_guess` / `guess_count` / `round_ended`, `ListingPublic`.
 
 *Demo:* a five-round game where round 1 closes after ~4s because everyone submitted, round 2 runs the full 30s, evaluation switches automatically, and final standings appear without clicking.
 *Acceptance:* **total SQL queries for the whole game = 2** (assert via a counting wrapper around the connection), no listing repeats within a game, late guess is rejected. Read the budget as a design constraint, not a test: photos live in their own table, so calling `list_photos` per round breaks it immediately — `draw_listings` has to return listings *with* their photos in one statement (a `ROW_NUMBER() OVER (PARTITION BY listing_id)` window query, not `ORDER BY RANDOM() LIMIT n`). `selection.py` is half SQL, and that is where this phase is hard.
@@ -317,7 +317,7 @@ Roughly two and a half days now: a day for soak, host transfer and the two F6 ha
 
 The test each of these cuts passed, and the one this section cannot give: a cut is clean when adding it back later is *additive* — the replay buffer needs one deque per room and one loop, and touches nothing that exists. That is why reconnect is here while `ListingPublic`, identity and `restart_game` are above: for those, cutting means rebuilding, and a graded demo of a game that leaks its prices or cannot be restarted does not get the benefit of the doubt.
 
-**On the annotations rather than deletions:** line numbers in this file are cited from `protocol.py`, `ws.py`, `f2_steps.md` and the devlog, so removing a line silently breaks every reference below it. When a phase is finished, leave its annotations; outcomes belong in `docs/devlog/`.
+**On the annotations rather than deletions:** line numbers in this file are cited from `protocol.py`, `ws.py` and the `#L` citations throughout `src/` and `tests/`, so removing a line silently breaks every reference below it. When a phase is finished, leave its annotations and append instead — which is what the final section does. (This sentence used to also send outcomes to `docs/devlog/` and point at `f2_steps.md`. The devlog was never tracked, so a reader cloning the repository could not follow it; the step cards and `development_history.md` were deleted 2026-12-15. Both are explained in that final section.)
 
 ---
 
@@ -462,3 +462,90 @@ The scoring deviation, Docker, the R2 photos, the leaderboard, `restart_game`, t
 F0–F5 as built, and every cut in the table above except the single row marked ⚠. F5's persistence, seat
 upgrade and leaderboard are provider-blind — they ask *which `users` row*, never *who signed this* — so
 nothing built before this decision is thrown away by it.
+
+---
+
+## What has changed since these cards were written — 2026-12-15
+
+*Appended, not woven in. Nothing above this line moved, and nothing below it will be inserted above it:
+the `#L` citations spread through `src/` and `tests/` count lines in this file, so one inserted line
+would silently mispoint hundreds of them. Annotate where it stands, append what is new — the rule this
+file set for itself at #L3 and #L320 is the rule this section follows.*
+
+### The four process documents are deleted
+
+`development_history.md`, `f2_steps.md`, `f3_steps.md` and `f5_steps.md` are gone. They were build
+scaffolding written for whoever was building — one step, one new idea, one commit — and by December they
+contradicted the tree they described rather than merely duplicating it:
+
+- `development_history.md` marked **F2, F3, F5 and F6 as not started**, recorded "Tests at `HEAD`:
+  16 passed" where the suite is 141, and every one of its links pointed into `docs/devlog/`, **which was
+  never tracked** — so the file was a contents page for a folder a reader could not open.
+- `f3_steps.md` claimed `ListingPublic` was missing and that nothing ever read a deadline, and left all
+  four of F3's acceptance checkboxes empty three pages after the same file said the work was done.
+- `f5_steps.md` named `config.DEV_AUTH` as "the toggle #L230 asks for". There is no `DEV_AUTH` in `src/`.
+
+Deleting them is not hiding the process: the reasoning those cards carried is in the places it governs,
+which is where a reader looks. Specifically —
+
+| what the card argued | where it lives now |
+|---|---|
+| the `loop.call_at` timer, and why nothing else may mint `DeadlineReached` | #L201 above, and `src/game/room.py`'s module docstring |
+| one `game_result` table instead of the two the card names | `src/repositories/schema.py`, the comment above `CREATE TABLE game_result` |
+| no weighted wildcard round | `src/game/selection.py`'s docstring |
+| the two worlds (`client` vs `live`) and why overlapping `TestClient` sockets tear each other down | `tests/conftest.py` and `tests/wsclient.py` headers |
+| the traps register (seq ordering, the 4003 paradox, `--reload` wiping rooms) | as comments where each trap bites: `api/ws.py`, `test_ws_lobby.py`, README |
+| phase status, test counts, what happened when | this file's phase cards, and `git log` |
+
+### Statements above that the shipped tree contradicts
+
+Read the line, then read this. Line numbers are of THIS file, as of this section being appended.
+
+| line | it says | what is true |
+|---|---|---|
+| #L9, #L15 | "The repository only contains the data layer and ETL… Missing: entry point, web layer, WebSocket layer, tests, Dockerfile" | It is the state the project STARTED from, stated in the present tense. All six exist now; `docs/development_history.md` used to be the thing that said so, and it is deleted. |
+| #L13, #L258, #L300, #L391 | refer to `scraper.py` as part of this repository | Removed from the tree in `658ec12`. The ETL still exists outside the repository — it is the origin of the 2,000-listing development database — but nothing here runs it, and `scripts/seed.py` is now what gives a fresh clone something to play with. |
+| #L104 | "`restart_game` is missing from this table ever since it was written" | Implemented: `api/ws.py` `case CmdRestartGame`, state's `_restart_game`, proven in `test_persistence.py`. The command table stayed incomplete and that is now a documentation fact, not a missing feature. |
+| #L139 | the shipped scoring curve is "never zero, so even a bad guess can be ranked" | **`tests/test_scoring.py` disproves this.** `exp` underflows: `points(3304, 1000) == 0`, and a 1 CZK guess scores 10 while a guess four times the true price scores 0. The curve is better than the brief's, and the sentence justifying it is too strong. The test is the honest record; the sentence should be read as amended. |
+| #L156 | "the SQL only lives as a one-liner in `README.md:200`" | There was no README when that was written and there is one now; `draw_listings` is in `listing_repository.py`. |
+| #L204 | "total SQL queries for the whole game = 2 (assert via a counting wrapper)" | The wrapper asserts **1**. The draw is one statement including its photo JOIN, so the budget was met by doing it in one rather than two. Read #L204 as a ceiling on the draw, which is what the card it came from meant. |
+| #L221 | "Two new tables (`game_result`, `game_result_player`)" | **One** table. Argued in `schema.py`; the idempotency key `UNIQUE (room_code, game_no, user_id)` does the work the header row was supposed to do. |
+| #L259 | "No lint, type checker, or CI." | CI exists (`.github/workflows/ci.yml` and `bitbucket-pipelines.yml`, running `pytest -q` plus `node --check` on every client file). Still no linter or type checker, so that half of the sentence stands. |
+| #L296, #L31, #L230, #L232, #L435 | `DEV_AUTH` is a toggle, must be `False` outside dev, and `#L232`'s acceptance refuses a `dev:` token | **There is no `DEV_AUTH`.** #L403 already said so when own-login landed; the other lines were never brought round. What shipped is stricter in one way and looser in another: there is no dev path at all, so no toggle can be left on — and no `GUESSBNB_SECRET` enforcement either, where #L432/#L406 said a missing secret should be fatal and "the check costs nothing to add and is not added yet". It still costs nothing. |
+| #L312 | "There is no `.html` and no `.js` in this repository" | Eight `.js`, two `.html`, and the client is the part a marker sees first. `screens.js`/`ui.js`/`lobby.js`/`guess.js`/`room.js`/`ws.js`/`landing.js` plus vendored Leaflet. |
+| #L408 | "`cachetools` is still in `requirements.txt` since nothing here removed it" | It is not there. #L230 and #L426 have it right. |
+
+### Also landed on 2026-12-15, after a pass over the whole tree
+
+- **`Dockerfile` and `.dockerignore`.** #L295 called Docker "the cheapest mandated item on the list" and
+  it was the only mandated item still missing. `--workers 1` is written into `CMD`, `data/` and `.env` are
+  excluded from the image, and the unprivileged user owns `/app/data`. Built and run the same day rather
+  than only written: 245 MB, `/` and `/healthz` serve, `/api/cities` goes from `[]` to four cities after
+  `docker exec … python scripts/seed.py`, the demo photo is served at 200, **a real WebSocket handshake
+  completes** — which is `uvicorn[standard]` earning its keep — `id` inside says `uid=1000(guessbnb)`, and
+  `docker stop` gives exit code 0.
+- **`README.md`** — install, seed, run, test, Docker, the two deviations, and the known gaps below.
+- **`scripts/seed.py`** — 12 synthetic listings per city. A cloned repository had no `data/`, so the app
+  booted against an empty database and every game refused with `NOT_ENOUGH_LISTINGS`; the suite noticed
+  only by skipping (`133 passed, 8 skipped` unseeded, `141 passed` seeded — the eight skip for a reason
+  that names itself, and were never weakened to get there).
+- **`uvicorn[standard]`** in `requirements.txt`. Bare uvicorn answers `/healthz` and then refuses every
+  `/ws` upgrade; it looked fine only because `requirements-dev.txt` happened to install `websockets`.
+- **The hostless host, wired.** #L223's rule was implemented in `state.py` and unit-tested by passing
+  `deliberate=True` by hand, while the `leave_room` arm never passed it — so a host who pressed leave
+  kept `close_room`/`restart_game`/`next_round` forever and the test stayed green. Fixed, with
+  `test_a_host_who_leaves_cannot_start_the_game` driving it over a real socket. The same class of gap
+  #L233 already recorded for `RestartGame`; twice is a pattern, and the pattern is a unit test that
+  constructs the flag nothing sets.
+- **`logging` replaces six `print`s and two `traceback.print_exc()`s**, one of which was printing every
+  generated room code to stdout.
+- **Dead code removed**: `photo_repository.py` (five functions, no callers), four CRUD functions in
+  `listing_repository.py`, `get_user_by_auth0_id`, `update_user`, an unused fixture whose table did not
+  match `schema.py`, and the debug scaffolding in `tests/`.
+
+### Still open, said here rather than left to be found
+
+`SIGTERM` does not broadcast `room_closed{server_shutdown}` (the event exists, nothing sends it — #L232's
+unfinished bullet); `GUESSBNB_SECRET` is not required at startup; `resume` accepts a seat id without
+checking anything else against it, and `ResumePayload.token` is never compared; `/api/login` has no rate
+limiting. Each is also in README under *Known gaps*, because that is where a reader will be standing.
