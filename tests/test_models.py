@@ -52,3 +52,7 @@ def test_listing_public_from_a_full_listing():
 
     assert not hasattr(sanitized, "price")
     assert "price" not in sanitized.model_dump()
+
+    # `external_id` is the upstream listing's own address, so publishing it publishes the answer:
+    # `airbnb.com/rooms/<external_id>`. It is in the table for the ETL's sake and stops at this model.
+    assert "external_id" not in sanitized.model_dump()

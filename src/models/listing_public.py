@@ -2,10 +2,13 @@ from pydantic import BaseModel, Field, field_validator
 
 
 class ListingPublic(BaseModel):
+    """What a client may know about a listing.
 
+    No `price` and no `external_id`: the price is the answer to the round, and the source id is the
+    live listing's own address — `airbnb.com/rooms/<external_id>` is the same lookup.
+    """
 
     id: int
-    external_id: str = Field(..., min_length=1, max_length=64)
     city: str = Field(..., min_length=1, max_length=64)
     country: str = Field(..., min_length=1, max_length=64)
     neighbourhood: str | None = Field(None, max_length=64)

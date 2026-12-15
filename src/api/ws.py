@@ -240,11 +240,12 @@ def _wire(app, room, event):            # state.py event -> wire model, the #L24
 
         case RoundStarted():
             # The one place the secret is dropped, so it is the one place worth over-explaining.
-            # ListingPublic has no price FIELD, which is why `exclude` is belt-and-braces rather
-            # than the mechanism — and EvtRoundStarted around it is not decoration: protocol.py
+            # ListingPublic has no price and no external_id FIELD, which is why `exclude` is
+            # belt-and-braces rather than the mechanism — and EvtRoundStarted around it is not
+            # decoration: protocol.py
             # types `listing` as a bare dict (trap 4), so this construction plus step 8's test is
             # the entire wall between a renamed field and a leaked answer.
-            public = ListingPublic(**event.listing.model_dump(exclude={"price"}))
+            public = ListingPublic(**event.listing.model_dump(exclude={"price", "external_id"}))
             return EvtRoundStarted(
                 seq=_next_seq(app, room.room_code),
                 data=RoundStartedPayload(
