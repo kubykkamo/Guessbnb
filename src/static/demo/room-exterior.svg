@@ -1,0 +1,15 @@
+<!-- Demo gallery photo — see room-living.svg for why these exist. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" role="img" aria-label="Illustration of a building facade">
+  <rect width="800" height="500" fill="#cddbe6"/>
+  <rect y="410" width="800" height="90" fill="#9aa7b0"/>
+  <rect x="120" y="70" width="560" height="340" fill="#c98f6d"/>
+  <rect x="120" y="70" width="560" height="22" fill="#a9755a"/>
+  <g fill="#f2ece2">
+    <rect x="170" y="130" width="90" height="110"/><rect x="300" y="130" width="90" height="110"/>
+    <rect x="430" y="130" width="90" height="110"/><rect x="560" y="130" width="90" height="110"/>
+    <rect x="170" y="270" width="90" height="110"/><rect x="430" y="270" width="90" height="110"/>
+    <rect x="560" y="270" width="90" height="110"/>
+  </g>
+  <rect x="300" y="290" width="90" height="120" fill="#6b4a38"/>
+  <text x="40" y="470" font-family="system-ui, sans-serif" font-size="26" fill="#33414b">Demo photo — facade</text>
+</svg>

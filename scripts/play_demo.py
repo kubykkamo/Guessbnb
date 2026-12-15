@@ -6,7 +6,9 @@ something to be accepted against (roadmap #L267: it "serves as manual acceptance
 subsequent phase"). The harness it is built from is `tests/wsclient.py` turned the right way
 round: there the assertions drive the socket, here the game does and the printing is the product.
 
-    uvicorn src.api.main:app --reload          # a hand-started server, as the card asks
+    uvicorn src.api.main:app --port 8000       # NO --reload: it restarts the process on every save,
+                                               # and rooms live in RAM, so a save mid-round cancels the
+                                               # round's deadline and the game appears to freeze
     python scripts/play_demo.py --players 3 --rounds 3
 
 Every frame every seat receives is printed with its `seq`, in arrival order, so the fan-out is

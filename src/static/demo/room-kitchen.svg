@@ -1,0 +1,15 @@
+<!-- Demo gallery photo — see room-living.svg for why these exist. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" role="img" aria-label="Illustration of a kitchen">
+  <rect width="800" height="500" fill="#dfe4e6"/>
+  <rect y="370" width="800" height="130" fill="#b9c2c6"/>
+  <rect x="60" y="120" width="300" height="120" rx="6" fill="#7f8c93"/>
+  <rect x="72" y="132" width="132" height="96" fill="#9fb0b7"/>
+  <rect x="216" y="132" width="132" height="96" fill="#9fb0b7"/>
+  <rect x="60" y="270" width="620" height="100" rx="6" fill="#8d6f5a"/>
+  <rect x="60" y="258" width="620" height="18" fill="#c8cfd3"/>
+  <rect x="440" y="292" width="150" height="60" fill="#5f6b70"/>
+  <circle cx="515" cy="322" r="18" fill="#3f4a4e"/>
+  <rect x="620" y="292" width="40" height="60" fill="#5f6b70"/>
+  <ellipse cx="240" cy="420" rx="110" ry="24" fill="#a7b1b5"/>
+  <text x="40" y="470" font-family="system-ui, sans-serif" font-size="26" fill="#3d4346">Demo photo — kitchen</text>
+</svg>

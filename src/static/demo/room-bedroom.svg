@@ -1,0 +1,13 @@
+<!-- Demo gallery photo — see room-living.svg for why these exist. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" role="img" aria-label="Illustration of a bedroom">
+  <rect width="800" height="500" fill="#e6e0ea"/>
+  <rect y="368" width="800" height="132" fill="#c3b9cb"/>
+  <rect x="150" y="250" width="420" height="130" rx="10" fill="#6f5f80"/>
+  <rect x="150" y="212" width="420" height="60" rx="10" fill="#f0eef5"/>
+  <rect x="176" y="182" width="150" height="52" rx="8" fill="#ffffff"/>
+  <rect x="396" y="182" width="150" height="52" rx="8" fill="#ffffff"/>
+  <rect x="120" y="120" width="40" height="260" rx="6" fill="#4f4360"/>
+  <rect x="600" y="120" width="40" height="260" rx="6" fill="#4f4360"/>
+  <rect x="620" y="90" width="120" height="150" rx="6" fill="#b3c6d4"/>
+  <text x="40" y="470" font-family="system-ui, sans-serif" font-size="26" fill="#443c4e">Demo photo — bedroom</text>
+</svg>
