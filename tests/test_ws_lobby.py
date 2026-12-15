@@ -182,6 +182,51 @@ async def test_full_room_refuses_the_next_player_with_4004(live):
         assert await recv_closed(late) == (4004, "room full")
 
 
+async def test_resuming_into_a_full_room_is_refused(live):
+    """The 4004 test's twin, with the step that was missing: a ghost seat coming back on `resume`.
+
+    `join_room` caps connected players and `resume` did not, so a churned room could go past
+    MAX_PLAYERS once its ghosts returned. That is not cosmetic: `guess_count` is bounded by MAX_PLAYERS,
+    and a frame `_wire` cannot build drops the whole event batch it sits in — the round's reveal with
+    it — so the room keeps scoring while every player stares at a countdown that never resolves.
+
+    The refusal is an error frame and not a close, because the returning player still holds a seat and
+    the socket; that is what `room.js` falls back on. Asserted by reusing the same socket afterwards.
+    """
+    async with AsyncExitStack() as seats:
+        host = await seats.enter_async_context(connect(live))
+        code = await create_room(host, "host")
+        for _ in range(MAX_PLAYERS - 2):
+            guest = await seats.enter_async_context(connect(live))
+            await join_room(guest, code, "guest")
+
+        # One seat hangs up, and its `player_id` is the only thing a `resume` will be handed.
+        away = await seats.enter_async_context(connect(live))
+        ghost = (await join_room(away, code, "away"))["data"]["you"]["player_id"]
+        await away.close()
+
+        # The host's `player_left` is the synchronisation: without waiting for it this races the
+        # server noticing the death, and a room that is not yet full admits the replacement anyway.
+        for _ in range(MAX_PLAYERS):
+            frame = await recv(host)
+            if frame["t"] == "player_left" and frame["data"]["player_id"] == ghost:
+                break
+        else:
+            raise AssertionError("the departure never reached the host")
+
+        replacement = await seats.enter_async_context(connect(live))
+        await join_room(replacement, code, "replacement")      # takes the freed slot, so it is legal
+
+        returner = await seats.enter_async_context(connect(live))
+        await send(returner, "resume", player_id=ghost)
+        refused = await recv(returner)
+        assert refused["t"] == "error", f"`resume` into a full room answered {refused['t']}"
+        assert refused["data"]["code"] == "ROOM_FULL", refused["data"]
+
+        await send(returner, "resume", player_id="no-such-seat")
+        assert (await recv(returner))["data"]["code"] == "NOT_SEATED", "the socket died on the refusal"
+
+
 async def test_settings_from_the_host_reach_both_sockets_identically(live):
     """The equal `seq` is the real content of the test, not the city name: one event, one number, two
     sockets. Two sockets reading 5 and 6 would mean the room emitted the event twice.

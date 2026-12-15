@@ -543,6 +543,13 @@ async def read(ws: WebSocket, connection: dict) -> None:
                     # the code is remembered client-side, so "no such seat in any room" is the true
                     # sentence and "no such room" would be a lie about a room we never looked up.
                     q.put_nowait(_refuse("NOT_SEATED", f"no seat {d.player_id} in any room"))
+                elif sum(p.connected for p in found[0].players.values()) >= MAX_PLAYERS:
+                    # `join_room` caps CONNECTED players and `resume` used not to, so a room that churned
+                    # — ghosts out, replacements in, ghosts back on `resume` — could exceed MAX_PLAYERS.
+                    # `guess_count` is bounded by MAX_PLAYERS, and a frame `_wire` cannot build drops the
+                    # whole event batch it sits in, which is the round's reveal. Refusing the returner is
+                    # the cheap side of that: an error frame, the socket stays open, nothing is seated.
+                    q.put_nowait(_refuse("ROOM_FULL", f"room {found[0].room_code} is full"))
                 else:
                     room, me = found
                     connection["player_id"] = me.player_id
