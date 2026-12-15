@@ -111,17 +111,61 @@ export function saveAccount(session) { localStorage.setItem(ACCOUNT_KEY, JSON.st
 export function clearAccount() { localStorage.removeItem(ACCOUNT_KEY); }
 export function readToken() { return readAccount()?.token ?? null; }
 
-// /api/login and /api/register, which answer with our own HS256 token. FastAPI's 422 carries `detail` as
-// a list of problems, so only a string detail is worth showing the player verbatim.
+// /api/login and /api/register, which answer with our own HS256 token.
+//
+// What a failure says. A rejected body is 422 with `detail` as a LIST of pydantic problems — machine
+// readable, and no sentence a player can act on, so a six-character password used to print
+// "/api/login answered 422" at someone who had done nothing wrong but type too briefly. The limits come
+// out of `ctx`, which is what the server just reported, rather than being copied into this file and left
+// to drift from `src/config.py`. A string `detail` is already a sentence written for a human
+// (`401 "Wrong username or password."`, `409 "That username is taken."`) and is shown exactly as it
+// arrived — which also keeps the login answer deliberately vague, as the endpoint intends.
+//
+// Exported because there is no JS test runner: `node -e "import(...)"` can print every branch of this
+// wording, which is the only way to check a sentence without opening a browser.
+const FIELD_NAMES = { username: "username", password: "password" };
+
+export function authProblem(detail, status) {
+  if (typeof detail === "string" && detail.trim()) return detail.trim();
+
+  if (Array.isArray(detail)) {
+    const problem = detail.find((p) => Array.isArray(p?.loc) && p.loc.length > 1) ?? detail[0] ?? {};
+    const field = FIELD_NAMES[problem?.loc?.[1]] ?? null;
+    const limit = problem?.ctx ?? {};
+    if (problem?.type === "missing") return "Both a username and a password, please.";
+    if (field === "password") {
+      if (limit.min_length) return `That password is too short — it needs at least ${limit.min_length} characters.`;
+      if (limit.max_length) return `That password is too long — ${limit.max_length} characters at most.`;
+      return "That password doesn't look right. Try a different one.";
+    }
+    if (field === "username") {
+      if (limit.max_length) return `Usernames are at most ${limit.max_length} characters — pick a shorter one.`;
+      return "Pick a username first.";
+    }
+    return "That didn't look right. Check the username and password and try again.";
+  }
+
+  // No usable detail: a 500 is the server's problem, anything else is nobody's fault worth naming.
+  // The status stays out of the player's way either way; `guess.js`'s log is where a code belongs.
+  if (status >= 500) return "The server couldn't take that. Try again in a moment.";
+  return "The server didn't accept that. Try again.";
+}
+
 export async function signIn(path, body, fetchImpl = fetch) {
-  const response = await fetchImpl(path, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  let response;
+  try {
+    response = await fetchImpl(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    // fetch rejects rather than resolving: "Failed to fetch" in Chrome, "Load failed" in Safari, and
+    // the player has no way to know from either that the answer is `uvicorn src.api.main:app`.
+    throw new Error("Can't reach the server. Is it running on this port?");
+  }
   if (!response.ok) {
-    const detail = (await response.json().catch(() => ({})))?.detail;
-    throw new Error(typeof detail === "string" ? detail : `${path} answered ${response.status}`);
+    throw new Error(authProblem((await response.json().catch(() => ({})))?.detail, response.status));
   }
   return response.json();
 }

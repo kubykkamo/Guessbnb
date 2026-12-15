@@ -158,7 +158,11 @@ async function authenticate(path, button) {
     show("");
     loadBoard(limit);                                       // a new account is a row on the board
   } catch (error) {
-    show(error.message);                                    // 401, 409 "That username is taken", no server
+    // Every sentence here is written for the player, by `signIn`/`authProblem`: the endpoint's own words
+    // when it has them ("Wrong username or password.", "That username is taken."), the reported length
+    // limit when a field broke a rule, "can't reach the server" when nothing is listening. Never a
+    // status code — that belongs in an event log, and there is one on the room page.
+    show(error.message);
   } finally {
     button.disabled = false;
   }
