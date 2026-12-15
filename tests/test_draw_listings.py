@@ -184,8 +184,11 @@ async def test_asking_for_more_than_the_city_has_returns_what_exists(db):
     decides whether a small city may host the game. Raising here would move that decision into
     the repository, and returning a padded list would give round 3 somebody else's flat.
 
-    Reachable in tests long before production — conftest's own `seed_listings` holds two Prague
-    listings, so a five-round game against it lands here.
+    Reachable in tests long before production: this very test seeds two Prague listings and then asks
+    for more than two, which is what a five-round game against a small city does. (It used to point at
+    conftest's `seed_listings` instead, a fixture with no callers and a table that did not match
+    `schema.py` — `id TEXT PRIMARY KEY`, a price stored as a string. Deleted rather than corrected,
+    because a fixture nobody uses cannot be wrong in a way anyone sees.)
     """
     await add_listing(db)
     await add_listing(db)

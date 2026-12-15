@@ -1,5 +1,4 @@
 import itertools
-from pprint import pprint
 from src.game.state import SubmitGuess, RoundEnded, RoundStarted, StartGame, DeadlineReached, \
     GameFinished, Phase, SetSettings, NextRound, \
     LobbyUpdated, PeerLeft, PeerReconnected, PlayerLeft, RestartGame
@@ -40,16 +39,7 @@ async def test_two_players_submit_ends_round(room_with_two_players):
 
     assert isinstance(events_p2[-1], RoundEnded)
 
-    # print("--- P1 EVENTS ---")
-    # pprint(events_p1)
-    # print ("--- P2 EVENTS ---")
-    # pprint(events_p2)
     round_ended = events_p2[-1]
-    # print("--- RESULT EVENT ---")
-    # pprint(round_ended)
-    # print("--- RESULTS ---")
-    # pprint(round_ended.results)
-
 
     assert len(round_ended.results) == 2
 
@@ -153,57 +143,32 @@ async def test_guess_at_deadline_instant_evaluates_once(room_with_two_players):
     
         # evaluated exactly once (#L181) - the timer that lost the race must not score it again
     assert len([e for e in events_p2 + events_p3 if isinstance(e, RoundEnded)]) == 1
-    assert room.players["p2"].score == 67  
-
-    # pprint(events_p2)
+    assert room.players["p2"].score == 67
 
 
-# --- three more from the list: arrange + act are yours, the asserts are fixed.
-# Names the asserts expect you to bind: room, events, scores_before, in_lobby,
-# in_round, ghost. Until you fill them in each of these fails with NameError -
-# that red is the hole, not a bug.
+# --- the three that finish the phase: a game that ends, a deadline that is stale, and the order the
+# --- guards are tried in. Each is written as arrange / act / assert, and the names the asserts read
+# --- (`events`, `scores_before`, `in_lobby`, `in_round`, `ghost`) are the act's output, not magic.
 
 
 async def test_full_game_reaches_game_over(room_with_two_players):
-    """_advance()'s finish branch has never run in a test - nothing here proves a game
-    can end. Play at least two rounds, so REVEALING -> ROUND_OPEN is walked and not
-    just the last hop.
+    """_advance()'s finish branch, which nothing else exercises: no other test plays a game to its
+    end, so until this one nothing proved a game CAN end. At least two rounds, so REVEALING ->
+    ROUND_OPEN is walked rather than only the last hop.
     """
     room = room_with_two_players
+    draw = [drawn_listing(1700, "Brno"), drawn_listing(2400, "Brno"), drawn_listing(2100, "Brno")]
 
-    dummy_listings = [drawn_listing(1700, "Brno"),
-                              drawn_listing(2400, "Brno"),
-                              drawn_listing(2100, "Brno")]
-
+    # Arrange: settings (host only, in LOBBY) and a draw big enough for the round count.
     await room.handle(SetSettings(player_id="p1", city="Brno", rounds=3))
+    await room.handle(StartGame(player_id="p1", listings=draw))
 
-    await room.handle(StartGame(player_id="p1", listings=dummy_listings))
-
-
-
-
-    await room.handle(SubmitGuess(player_id="p1", round=room.round_token, price=1800))
-    await room.handle(SubmitGuess(player_id="p2", round=room.round_token, price=2000))
-
-    await room.handle(NextRound("p1"))
-
-   
-
-    await room.handle(SubmitGuess(player_id="p1", round=room.round_token, price=1900))
-    await room.handle(SubmitGuess(player_id="p2", round=room.round_token, price=2100))
-
-    await room.handle(NextRound("p1"))
-
-
-    await room.handle(SubmitGuess(player_id="p1", round=room.round_token, price=1500))
-    await room.handle(SubmitGuess(player_id="p2", round=room.round_token, price=1400))
-
-    events = await room.handle(NextRound("p1"))
-
-    # ARRANGE - settings (host only, LOBBY), a draw big enough for the round count, start
-    # ACT     - play every round to the very end; bind the events of the LAST handle()
-    #           call to `events`
-    # pprint(events)
+    # Act: three rounds played to the very end, each closed by `next_round` shortening the reveal.
+    # `room.round_token` is read fresh every time rather than captured — P-021 forbids inventing one.
+    for first, second in [(1800, 2000), (1900, 2100), (1500, 1400)]:
+        await room.handle(SubmitGuess(player_id="p1", round=room.round_token, price=first))
+        await room.handle(SubmitGuess(player_id="p2", round=room.round_token, price=second))
+        events = await room.handle(NextRound("p1"))      # the LAST call's events are the ones asserted
 
     assert isinstance(events[-1], GameFinished)
     assert room.phase is Phase.GAME_OVER
@@ -216,47 +181,36 @@ async def test_full_game_reaches_game_over(room_with_two_players):
     assert [s["score"] for s in events[-1].standings] == sorted(
         (s["score"] for s in events[-1].standings), reverse=True)   # ranked
 
-    #MUTATION - name the one line in state.py that, changed, turns this red.
-
-
 async def test_stale_deadline_is_discarded(room_with_two_players):
-    """#L65 - a timer carrying an old round's token is discarded rather than answered.
-    Get into round 2 the way the game really does; P-021 forbids assigning a token by
-    hand.
+    """#L65: a timer carrying an old round's token is discarded, not answered.
+
+    The scenario is real rather than contrived — `_sync_timer` cancels the handle, but a
+    `DeadlineReached` already sitting in the queue cannot be recalled, so a room that advanced early
+    WILL receive one. Answering it would evaluate the current round against the previous round's
+    listing.
+
+    Round 2 is reached the way the game really does it: P-021 forbids assigning a token by hand, so a
+    token captured here is one the machine handed out, and the assertion is about the machine's memory
+    rather than about this test's ability to set up a state.
     """
     room = room_with_two_players
+    draw = [drawn_listing(1700, "Brno"), drawn_listing(2400, "Brno"), drawn_listing(2100, "Brno")]
 
-
-    # ARRANGE - reach round 2 for real, then remember the scores in `scores_before`
-
-    token = room.round_token
-    
-    dummy_listings = [drawn_listing(1700, "Brno"),
-                                  drawn_listing(2400, "Brno"),
-                                  drawn_listing(2100, "Brno")]
-    
-    await room.handle(StartGame(player_id="p1", listings=dummy_listings))
-    round1_token = room.round_token  # až po startu 1. kola
-
+    # Arrange: play round 1 out so the machine is genuinely in round 2, and remember the scores.
+    await room.handle(StartGame(player_id="p1", listings=draw))
+    round1_token = room.round_token                      # the token round 1 was opened with
     await room.handle(SubmitGuess(player_id="p1", round=round1_token, price=1900))
     await room.handle(SubmitGuess(player_id="p2", round=round1_token, price=2100))
-    await room.handle(NextRound(player_id="p1"))  # teď jsi reálně ve 2. kole
-
+    await room.handle(NextRound(player_id="p1"))         # now in round 2 for real
     scores_before = {p.player_id: p.score for p in room.players.values()}
+
+    # Act: the deadline that never got recalled, from the round that has already been evaluated.
     events = await room.handle(DeadlineReached(round1_token))
-    pprint(events)
-    
-    
-
-
-    # ACT     - send the DEADLINE of round 1 and bind its events to `events`
 
     assert events == []                              # not [Error(...)], not [RoundEnded]
     assert room.round_no == 2
     assert room.round_token == 2                     # a counter: once per round opened
     assert {p.player_id: p.score for p in room.players.values()} == scores_before
-
-    # MUTATION - name the one line in state.py that, changed, turns this red.
 
 
 async def test_guard_precedence(room_with_two_players):
@@ -265,24 +219,20 @@ async def test_guard_precedence(room_with_two_players):
     thing that regressed, not the individual codes.
     """
     room = room_with_two_players
-    dummy_listings = [drawn_listing(1700, "Brno"),
-                                      drawn_listing(2400, "Brno"),
-                                      drawn_listing(2100, "Brno")]
+    draw = [drawn_listing(1700, "Brno"), drawn_listing(2400, "Brno"), drawn_listing(2100, "Brno")]
 
-    # ACT 1 - p2 (seated, not host) sends set_settings while still in LOBBY -> `in_lobby`
-    in_lobby = await room.handle(SetSettings(player_id="p2", city="Brno",  rounds=3))
-    # ACT 2 - start the game, then send that same command again in ROUND_OPEN -> `in_round`
-    await room.handle(StartGame(player_id="p1", listings=dummy_listings))
-    in_round = await room.handle(SetSettings(player_id="p2", city="Brno", rounds=3))
-    # ACT 3 - a player_id nobody has ever seated guesses in ROUND_OPEN       -> `ghost`
-    ghost = await room.handle(SubmitGuess(player_id="aaa", round=room.round_token, price=2000))
+    # Three refusals, each with two conditions that could be the reason. Which name comes back is the
+    # only visible record of the order the guards are tried in.
+    in_lobby = await room.handle(SetSettings(player_id="p2", city="Brno", rounds=3))   # seated, not host, LOBBY
+    await room.handle(StartGame(player_id="p1", listings=draw))
+    in_round = await room.handle(SetSettings(player_id="p2", city="Brno", rounds=3))   # same command, ROUND_OPEN
+    ghost = await room.handle(SubmitGuess(player_id="aaa", round=room.round_token, price=2000))  # never seated
+
     assert in_lobby[-1].code == "NOT_HOST"           # phase passed, the host check stopped it
     assert in_round[-1].code == "INVALID_STATE"      # phase is checked FIRST for this command...
     assert ghost[-1].code == "NOT_SEATED"            # ...but the player is checked first for that one
     assert room.phase is Phase.ROUND_OPEN            # none of the three moved the machine
     assert room.players["p2"].score == 0
-
-    # MUTATION - name the one line in state.py that, changed, turns this red.
 
 
 async def test_a_round_carries_its_listing_and_its_gallery(room_with_two_players):

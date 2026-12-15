@@ -130,8 +130,9 @@ def assert_no_price_leak(snapshot: dict, _path: str = "", *, top_level_only=()) 
 
     The snapshot is the security boundary of the whole game (#L127, Q-005) and in F2 it leaks on
     the FIRST frame, not in F3: `room_joined` carries `room_state` before any round exists, so a
-    `vars(room)` here would ship `draw` and `listing.price` to every client (trap 1 in
-    f2_steps.md). Walking keys rather than asserting one shape means the test still holds when
+    `vars(room)` here would ship `draw` and `listing.price` to every client — and that was the first
+    trap on the register, because it meant F2 leaked and not only F3. Walking keys rather than
+    asserting one shape means the test still holds when
     F3 adds real fields.
 
     `top_level_only` exempts names, and only as a key of the value handed in — never deeper. It

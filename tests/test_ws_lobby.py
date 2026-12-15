@@ -7,14 +7,18 @@ looks like a broken bus:
     client   in-process, one socket, may touch app.state
     live     subprocess uvicorn, many sockets, real fan-out
 
-The split of labour, as agreed: the test arranges and acts, the helper module
-`tests/wsclient.py` asserts. Arrange lines are plain, act lines are one `send`, and the asserts
-are calls that already know what a correct lobby looks like and fail in two seconds naming what
-they saw. The `client` half below was typed by the author; the `live` half was written to order
-on 2026-12-01 so F3 could start, which is worth knowing when reading it.
+The split of labour inside the file is by LAYER, not by author: a test arranges and acts, and
+`tests/wsclient.py` holds the asserts. That is why the arrange lines are plain and each act is a single
+`send` — the moment a test both drives the socket and interprets the frames, a failure cannot say
+whether the game is wrong or the reading of it is. The assert helpers are the ones that know what a
+correct lobby looks like, which is what lets them fail in two seconds naming what they saw rather than
+in an assertion about a dict.
+
+Which side of the split a check belongs on is decided by the fixture, and the two are not
+interchangeable: an in-process check can reach into `app.state` (so it can force a phase no command
+reaches) but cannot have two live sockets; a subprocess check has real fan-out but no such door.
 """
 from contextlib import AsyncExitStack
-from pprint import pprint
 
 import pytest
 from starlette.websockets import WebSocketDisconnect
@@ -28,9 +32,13 @@ from tests.wsclient import (assert_no_price_leak, connect, create_room, force_ph
 # --- the 4003 paradox, resolved by forcing the phase -------------------------------
 
 def test_joining_a_running_room_is_refused_with_4003(client):
-    """f2_steps.md step 6's paradox, retired: `start_game` is not an F2 command, so nothing can
-    leave LOBBY on its own — but the guard is real code and the phase is a field. `force_phase`
-    moves it, and the socket finds out what a running room says to a latecomer.
+    """The guard that shipped before it was reachable, and how a test reaches it anyway.
+
+    In F2 no command could leave LOBBY, so nothing over a socket could ever hit 4003 — while
+    `start_game` (F3) closed the gap for real, this test still uses `force_phase` because it is the
+    one that proves the GUARD rather than the route to it: the guard is real code and the phase is a
+    field, so the test moves the field and the socket finds out what a running room says to a
+    latecomer. The route is proven too, elsewhere — the `live` tests reach this phase by playing.
     """
     # One socket at a time, sequentially. Two overlapping websocket_connect contexts on one
     # TestClient do not merely fail to talk to each other (that is devlog 2026-11-29-04) —
@@ -90,14 +98,12 @@ async def test_closing_a_connection_announces_player_left(live):
         assert await recv_type(host) == "lobby_updated"
 
 
-# --- owed, and which fixture each one needs ---------------------------------------
+# --- the single-socket checks, all on `client` --------------------------------------
 #
-# Arrange and act here; the asserts are already written in wsclient.py.
-#
-#   client (ONE socket at a time; sequentially, never overlapping — see conftest)
-#     * room_joined snapshot holds no price          -> assert_no_price_leak(snapshot)
-#                                                     # the redaction boundary, trap 1: F2 leaks,
-#                                                     # not F3. Highest value test in this file.
+# One socket at a time, sequentially, never overlapping — conftest's two-worlds note explains why a
+# second overlapping TestClient context tears the first one down. Anything that needs "A sees B" lives
+# further down on `live`. The comment above each test says which claim it is the proof for; the ones
+# with a `#` note have a trap or a history behind them.
 
 def test_room_joined_snapshot_holds_no_price(client):
     with client.websocket_connect("/ws") as host:
@@ -127,8 +133,7 @@ def test_join_unknown_room_does_not_close_socket(client):
     with client.websocket_connect("/ws") as user:
         user.send_json({"t": "join_room", "seq": 0, "data": {"code": "ABCDEF", "display_name": "guest"}})
         msg = user.receive_json()
-        pprint(msg)
-        
+
         user.send_json({"t": "create_room", "seq": 0, "data": {"display_name": "host"}})
         msg2 = user.receive_json()
     assert msg["t"] == "error"

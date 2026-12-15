@@ -3,9 +3,7 @@ import pytest
 from pydantic import ValidationError
 
 from src.game.protocol import (CmdJoinRoom, CmdSetSettings, EvtError, RoundEndedPayload,
-                          decode_command)
-import pprint
-
+                               decode_command)
 
 
 def test_garbage_input_results_in_error():
