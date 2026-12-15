@@ -8,7 +8,7 @@
 // The map lives here too, and it is the only part of the client that talks to a third party
 // (tiles). See TILE_URL below for what that costs.
 
-import { $, countdown, czk, facts } from "./ui.js";
+import { $, BOARD_EMPTY, boardUnavailable, countdown, czk, facts } from "./ui.js";
 
 // One constant to swap, because this line is a licence decision and not a preference: the OSM
 // Foundation's tile-usage policy rules its public tile server out for production and heavy traffic,
@@ -204,7 +204,10 @@ export function guessCount(data) {
 
 export function renderReveal(data) {
   $("actualPrice").textContent = czk(data.actual_price);
-  countdown(data.deadline_ms, $("revealCountdown"));   // it ticks into the element and returns nothing
+  // The reveal's own wording, passed in because ui.js does not know which clock it is painting: the
+  // sentence in room.html is "Next round ___", so the number arrives with "in" in front of it.
+  countdown(data.deadline_ms, $("revealCountdown"),
+            { tick: (seconds) => `in ${seconds}`, closed: "opens any moment" });
   $("resultsRows").replaceChildren(...(data.results ?? []).map((row) => {
     const tr = document.createElement("tr");
     for (const cell of [row.display_name, `${czk(row.guess)} CZK`,
@@ -229,6 +232,11 @@ export function renderResults(data) {
     : "Not saved — the server reported persisted=false, so these standings exist only on this screen.";
 }
 
+// The results-screen half of the leaderboard. `landing.js` renders the same rows as table cells on the
+// landing page; the shapes differ because the two templates differ, and the shared sentences come from
+// ui.js so they cannot drift. See BOARD_EMPTY there.
+const mutedRow = (element, text) => Object.assign(element, { className: "muted", textContent: text });
+
 export function renderLeaderboard(rows) {
   const list = rows.map((row) => {
     const li = document.createElement("li");
@@ -236,11 +244,9 @@ export function renderLeaderboard(rows) {
     return li;
   });
   $("leaderboardRows").replaceChildren(...(list.length
-    ? list : [Object.assign(document.createElement("li"), { className: "muted",
-               textContent: "No accounts yet — guests are never on the board." })]));
+    ? list : [mutedRow(document.createElement("li"), BOARD_EMPTY)]));
 }
 
 export function leaderboardUnavailable(message) {
-  $("leaderboardRows").replaceChildren(Object.assign(document.createElement("li"), {
-    className: "muted", textContent: `Leaderboard unavailable: ${message}` }));
+  $("leaderboardRows").replaceChildren(mutedRow(document.createElement("li"), boardUnavailable(message)));
 }

@@ -40,6 +40,16 @@
     <a href="/">Back to the landing page</a> — check the code, or create a room of your own.
   </p>
 
+  <!-- ---------------- connecting ---------------- -->
+  <!-- `data-section="connecting"` is the value <body> ships with, so it has to name a panel or it names
+       nothing: until `room_joined` lands the page was a header and an empty gap, which is the one state
+       the landing page handles properly (it ships a visible stub) and this one did not. Revealed by the
+       same `panel()` loop that hides the others, and hidden by the first real one — no code here. -->
+  <p data-panel="connecting" class="stub">
+    Opening the socket and asking for the room… this needs JavaScript, and a request that never answers
+    means the server is not running on this machine.
+  </p>
+
   <!-- ---------------- lobby ---------------- -->
   <!-- Every panel ships HIDDEN. `panel()` reveals one, so before it has run — script still loading, a
        join refused, a join never sent — the page shows the banner and nothing else instead of all four
@@ -81,7 +91,9 @@
   <section data-panel="round" hidden>
     <div class="stack">
 
-      <!-- Horní řádek: fotky vlevo, mapa vpravo -->
+      <!-- Photos and map on one row, collapsing under 768px. The breakpoint is deliberately NOT the
+           page's own 900px: this row holds a 3:2 photo beside a map with a height of its own, and that
+           pair stops fitting sooner than the outer `.split` does. See `.media-grid` in app.css. -->
       <div class="media-grid">
         <div>
           <figure class="photo" id="photoBox">
@@ -94,13 +106,18 @@
         </div>
 
         <div class="mapWrap">
-          <div id="map" role="img" aria-label="approximate location of the listing"></div>
+          <!-- `region`, not `img`: Leaflet builds a real interactive map in here, with focusable zoom
+               buttons, and role="img" tells assistive tech to treat the whole subtree as one static
+               image — which hides those controls. The label still says what the region is for. -->
+          <div id="map" role="region" aria-label="approximate location of the listing"></div>
           <p id="mapFallback" class="muted" hidden></p>
           <p id="mapNote" class="hint" hidden></p>
         </div>
       </div>
 
-      <!-- Spodní řádek: podrobnosti a formulář pro tip -->
+      <!-- The listing's facts beside the guess form — the second row of the round card, and the only
+           place the server's redaction shows in markup: `listingFacts` is filled from ListingPublic, so
+           a price row cannot be added here without adding the field to the wire model first. -->
       <div class="split">
         <div class="card stack">
           <h2>What's the nightly rate?</h2>
@@ -122,9 +139,11 @@
           <div class="row">
             <button id="submitGuess" class="btn primary">Submit guess</button>
             <span id="guessState" class="muted" role="status"></span>
-            <span class="remaining">
-            <strong id="countdown"></strong> <strong>remaining...</strong>
-            </span>
+            <!-- One element, one owner: ui.js's `countdown` writes the whole phrase
+                 ("12.4 s remaining", then "round closed"). There used to be a literal
+                 "remaining..." beside this <strong>, and when the clock expired the script wrote the
+                 word "closed" into its own half — which read, in 23px bold, "closed remaining...". -->
+            <span class="remaining"><strong id="countdown">—</strong></span>
           </div>
         </div>
       </div>
@@ -139,8 +158,10 @@
         </tr></thead><tbody id="resultsRows"></tbody></table>
       <!-- The reveal deadline rides on `round_ended`, which is what lets this count down at all — the
            field state.py has carried since F3 step 3 and `_wire` used to drop. Clock-skew handling
-           (it reads REMAINING, never the deadline) is ui.js's `countdown` problem, not this page's. -->
-      <p class="muted">Next round in <strong id="revealCountdown">—</strong></p>
+           (it reads REMAINING, never the deadline) is ui.js's `countdown` problem, not this page's.
+           The words "in" and "opens any moment" come from the caller in screens.js, so this line is
+           only the sentence around the number. -->
+      <p class="muted">Next round <strong id="revealCountdown">—</strong></p>
     </div>
   </section>
 

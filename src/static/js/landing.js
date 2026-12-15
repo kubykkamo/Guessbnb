@@ -3,8 +3,11 @@
 // seat and the room's grace window (F4). The socket that does the work belongs to room.js.
 
 import { clearAccount, forgetYou, globalLeaderboard, readAccount, saveAccount, signIn } from "./ws.js";
+// `$` comes from ui.js rather than being re-declared here — it was, and the two copies drifted in name
+// only (`show` here, `banner` in ui.js) while doing the same two lines to a different element id.
+// ui.js touches no DOM at import time, so pulling it into the landing page costs nothing.
+import { $, BOARD_EMPTY, boardUnavailable } from "./ui.js";
 
-const $ = (id) => document.getElementById(id);
 const show = (message) => { $("error").textContent = message; $("error").hidden = !message; };
 
 // The notice ships VISIBLE in the markup and this line is the only thing that hides it, which is the
@@ -67,7 +70,7 @@ let limit = 10;          // what the last fetch asked for; Load more grows it, t
 function paintBoard(rows, requested) {
   const body = $("leaderboardRows");
   if (!rows.length) {                                      // an empty board is said, not filled in
-    body.replaceChildren(rowOf("No accounts yet — guests are never on the board."));
+    body.replaceChildren(rowOf(BOARD_EMPTY));
     $("more").disabled = true;
     return;
   }
@@ -94,7 +97,7 @@ async function loadBoard(next) {
     limit = next;
     paintBoard(rows, next);
   } catch (error) {
-    $("leaderboardRows").replaceChildren(rowOf(`Leaderboard unavailable: ${error.message}`));
+    $("leaderboardRows").replaceChildren(rowOf(boardUnavailable(error.message)));
     $("more").disabled = true;
   }
 }

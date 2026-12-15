@@ -16,7 +16,8 @@ const SLIDER = { min: 500, max: 20000, step: 50 };
 
 let socket = null;
 let token = null;      // the round TOKEN from round_started, never round_no (#L7)
-let sent = false;
+let sent = false;      // this round's guess has gone out — the double-tap guard
+let pending = false;   // …and has not been answered yet, in either direction. See awaiting().
 
 const price = () => Math.round(Number($("guessPrice").value) || 0);
 
@@ -72,6 +73,7 @@ function submit() {
     return;
   }
   sent = true;
+  pending = true;
   locked(true);
   $("guessState").textContent = "sent — waiting for the rest of the room";
 }
@@ -94,6 +96,7 @@ export function initGuess(theSocket) {
 export function openRound(roundToken) {
   token = roundToken;
   sent = false;
+  pending = false;
   locked(false);
   $("guessState").textContent = "";
   // The typed number deliberately SURVIVES into the new round — a player walking the same city
@@ -103,7 +106,21 @@ export function openRound(roundToken) {
 }
 
 export function markAcked() {
+  pending = false;      // answered: `sent` stays true, so a second press is still a double-tap
   $("guessState").textContent = "accepted — waiting for the rest of the room";
+}
+
+/**
+ * Is a guess in flight that no frame has answered yet?
+ *
+ * room.js asks this before it lets an `error` frame unlock the form. Without the question, every
+ * refusal the room makes — a `NOT_HOST` from Start game, a too-early `restart_game` — was treated as a
+ * refusal OF THE GUESS, so a guess the server had already accepted got unlocked with "you can try
+ * again", inviting exactly the second guess `sent` exists to prevent. `sent` cannot answer this: it is
+ * deliberately still true after an ack.
+ */
+export function awaiting() {
+  return pending;
 }
 
 export function count(data) {
@@ -117,6 +134,7 @@ export function refused(code) {
   // A refusal leaves the seat and the socket alone (every refusal in protocol.py is an event, not a
   // close), so the only correct reaction is to undo the optimistic lock and say why.
   sent = false;
+  pending = false;
   locked(false);
   $("guessState").textContent = `refused (${code}) — you can try again`;
 }

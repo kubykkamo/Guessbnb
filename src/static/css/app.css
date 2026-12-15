@@ -34,14 +34,17 @@ body {
 /* Wide enough for the round's two columns — a 3:2 photo beside a readable guess card — without the
    text lines running 90 characters long. Below 900px everything below collapses to one column. */
 .shell { max-width: 1180px; margin: 0 auto; padding: 16px 16px 48px; }
-.narrow { max-width: 460px; }
 
 /* The one layout primitive: a section that is one column on a phone and media-left /
    decide-right on a desktop. minmax(0, …) on the left track is load-bearing — without it a grid
-   item containing a 1200px image refuses to shrink and pushes the whole page wider than the window. */
-.split { display: grid; gap: var(--gap); align-items: start;  }
+   item containing a 1200px image refuses to shrink and pushes the whole page wider than the window.
+   It was being silently undone here: this block declared grid-template-columns TWICE, and the second
+   one (`1fr 1fr`) won. `1fr` is shorthand for `minmax(auto, 1fr)`, and `auto` resolves to min-content
+   — precisely the overflow this comment warns about, so the rule that fixed it was also the rule that
+   removed it. One declaration, the one the comment describes. */
+.split { display: grid; gap: var(--gap); align-items: start; }
 @media (min-width: 900px) {
-  .split { grid-template-columns: minmax(0, 1.35fr) minmax(340px, 1fr);grid-template-columns: 1fr 1fr; }
+  .split { grid-template-columns: minmax(0, 1.35fr) minmax(340px, 1fr); }
 }
 
 /* The header that follows you around a room: code, round, and who you are. Small enough to live on
@@ -52,9 +55,10 @@ body {
 }
 .chrome .right { margin-left: auto; }
 .logo { font-size: 22px; color: var(--brand); }
-.brand { text-align: center; margin-bottom: 24px; }
-.brand h1 { margin: 0; letter-spacing: .12em; font-size: 28px; }
-.tagline { margin: 4px 0 0; color: var(--muted); }
+/* `.brand`, `.brand h1` and `.tagline` used to live here. Commit 16522c3 moved the welcome heading and
+   the tagline INSIDE the play card, which left three rules matching nothing — dead CSS is invisible
+   until someone opens devtools on a card and finds no rule for it. `.narrow` went the same way; it had
+   never been used at all. The heading is styled by `.wordmark` and `.lede` now. */
 
 .card {
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
@@ -62,7 +66,7 @@ body {
 }
 
 .card > summary { cursor: pointer; color: var(--muted); }
-.stack > * + * { margin-top: var(--gap); align-items: end; }
+.stack > * + * { margin-top: var(--gap); }   /* align-items went: it does nothing on children of a block */
 .row { display: flex; gap: 10px; flex-wrap: wrap; justify-content: space-between; }
 h2 { font-size: 23px; margin: 0; }
 .lede { font-size: 19px; margin: 0; margin-top: 10px; }
@@ -89,7 +93,7 @@ h2 { font-size: 23px; margin: 0; }
   border: 1px solid var(--line); background: var(--bg); color: var(--ink);
 }
 .tabular { font-variant-numeric: tabular-nums; }
-.remaining {font-size: 23px;}
+.remaining { font-size: 23px; }
 .seats { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .seat { display: flex; align-items: center; gap: 8px; }
 .seat.me strong::after { content: " ←"; color: var(--muted); }
@@ -115,7 +119,7 @@ h2 { font-size: 23px; margin: 0; }
    Sources are never upscaled beyond their own 1200 px because .split caps the left column well below
    that. Portrait shots get cropped top and bottom — the alternative is a card that jumps in height
    mid-round, 30 seconds before a deadline. */
-.photo { position: relative; margin: 0; order: 1}
+.photo { position: relative; margin: 0; }
 #photoImg { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; border-radius: 12px;
             background: var(--bg); display: block; }
 
@@ -184,7 +188,7 @@ h2 { font-size: 23px; margin: 0; }
    A height is not decoration: Leaflet measures its container when the map is created, and a div
    with no height is 0px tall, which reads as "Leaflet is broken" when it is this rule missing.
    Leaflet itself never sets a height on the container. */
-#map { height: 280px; border-radius: 10px; background: var(--bg); order: 2;}
+#map { height: 280px; border-radius: 10px; background: var(--bg); }
 
 /* Leaflet ships its own font stack for zoom buttons and attribution; inherit ours so the map does
    not look like a stranger pasted into the card. */
@@ -206,13 +210,16 @@ h2 { font-size: 23px; margin: 0; }
 #submitGuess { min-width: 168px; }
 #guessCard.submitted { opacity: .72; }
 
+/* Two `order` properties on .photo and #map were left by the pass that replaced this: they were
+   leftovers from when the media row was ONE flex container, and `order` does nothing to a grandchild
+   of a grid item. `.media-grid` is the layout now, which is also why the map's height is re-stated
+   inside the 768px block instead of relying on `#map`'s own rule. */
 .media-grid {
   display: grid;
   grid-template-columns: 1fr;
   gap: var(--gap);
   width: 100%;
 }
-
 
 @media (min-width: 768px) {
   .media-grid {
@@ -230,6 +237,3 @@ h2 { font-size: 23px; margin: 0; }
     min-height: 260px;
   }
 }
-
-
-

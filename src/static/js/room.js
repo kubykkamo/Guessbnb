@@ -117,28 +117,28 @@ socket
   })
 
   .on("round_started", (data) => {
-    // The token is kept only so a later guess can carry it back (#L7). It is not compared to
-    // round_no here, because in this implementation the two never differ — see devlog 2026-12-03.
-    // The token, not round_no, is what a guess has to carry back (#L7) — guess.js holds it and it
-    // is the only place that number goes out.
+    // `data.round` is the round TOKEN, not the round number, and it is the only thing a guess may carry
+    // back (#L7): `state.py` throws away any guess whose token is not the live one, which is what stops a
+    // guess typed during round 1 landing in round 2 after a slow socket. guess.js holds it and is the
+    // only place the number goes out again — which is why it is passed to openRound and not stored here.
     guess.openRound(data.round);
     $("roundNo").textContent = `Round ${data.round_no}/${data.rounds_total}`;
     renderRound(data);            // fill the DOM first…
     panel("round");               // …then make the panel visible…
     showMap();                    // …and only now build the map, which measures its container.
-    countdown(data.deadline_ms, $("countdown"));
+    countdown(data.deadline_ms, $("countdown"),
+              { tick: (seconds) => `${seconds} remaining`, closed: "round closed" });
   })
 
   .on("guess_ack", () => { banner(""); guess.markAcked(); })
   .on("guess_count", (data) => { guessCount(data); guess.count(data); })
 
   .on("round_ended", (data) => {
+    // The reveal's countdown runs INSIDE renderReveal (screens.js), which reads `deadline_ms` off this
+    // very frame and hands it to ui.js's countdown with the reveal's own wording. It is not done here
+    // because this file does not paint card contents — see the split at the top of screens.js.
     renderReveal(data);
     panel("reveal");
-    // No countdown here, on purpose: RoundEndedPayload carries no deadline_ms, so the client cannot
-    // know when the next round opens. The server arms one anyway (state.py #L90) and the phase moves
-    // on its own — which is exactly the gap noted in ws.py's _wire: the frame says a round ended,
-    // not which one or until when.
   })
 
   .on("game_finished", (data) => {
@@ -176,7 +176,11 @@ socket
 
     banner(`${data.code}: ${data.message}`);
     $("lost").hidden = me !== null;          // refused before seating: there is no room to be in
-    guess.refused(data.code);
+    // Only a guess still in flight is unlocked by a refusal. This ran unconditionally before, so any
+    // unrelated `NOT_HOST` — Start game pressed by a guest, a restart_game that was too early — unlocked
+    // a guess the server had ALREADY accepted and said "you can try again", which is an invitation to
+    // send the one second guess the client-side guard exists to stop.
+    if (guess.awaiting()) guess.refused(data.code);
     // The socket is still open — every refusal in protocol.py is an event, not a close — so the seat
     // is intact and the only thing to undo is the optimistic button.
     if (document.body.dataset.section === "lobby") lobby.reopen();
@@ -186,8 +190,13 @@ socket
 // A page opened without ?new= and without ?code= cannot know what to ask for; say so instead of
 // silently creating a room nobody asked for.
 if (!joinCode && !params.has("new")) {
+  // Say it and stop. This branch used to call `panel("lobby")` as well, which revealed a fully armed
+  // lobby — city dropdown, Copy, Save, Start game — on a page that never opens a socket, so every
+  // button answered "cannot send start_game: socket is absent". That is the fake affordance this
+  // project calls the one wrong answer three times over (app.css on `.stub`, index.html, ui.js on
+  // `banner`), and the `connecting` stub in room.html is the honest version of the same moment: this
+  // page has no room to show, so it shows a sentence instead of a room.
   banner("Open this page from the landing screen — it needs a room code or a new-room request.");
-  panel("lobby");
 } else {
   lobby = initLobby(socket);
   guess.initGuess(socket);

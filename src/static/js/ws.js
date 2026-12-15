@@ -50,7 +50,6 @@ export class RoomSocket {
     this.ws.send(JSON.stringify({ t, seq: 0, data }));
   }
 
-  close() { this.ws?.close(); }
 }
 
 // One line per event, for the log panel — the client's twin of the seq column play_demo.py prints.
@@ -136,8 +135,11 @@ export async function signIn(path, body, fetchImpl = fetch) {
 //
 // It is a session and not a preference: `sessionStorage` survives a reload and dies with the tab, so
 // closing the tab is a goodbye and reloading is not. Nothing sensitive in it — a seat id and a room
-// code, both already on screen — but since F4 a seat id is what a `resume` is accepted on, so it is
-// now a credential of sorts (OPEN.md Q-013).
+// code, both already on screen — but since F4 a seat id is what a `resume` is accepted on, so it is a
+// bearer value: whoever holds it can sit in that seat. `ResumePayload.token` exists and is NOT compared
+// against the seat, so there is no second factor to hold. Said here rather than left as a ticket id
+// because it is the one security property of the client that a reader cannot check from the code they
+// are looking at — the matching note is in README under "Known gaps".
 
 const YOU_KEY = "guessbnb.you";
 
