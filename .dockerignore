@@ -1,0 +1,40 @@
+# The image COPYs `src` and `scripts` explicitly, so none of the below can reach it by accident —
+# this file is about the build CONTEXT (everything Docker has to ship to the daemon before a build
+# starts) and about keeping that true if someone later writes `COPY . .`.
+#
+# Order of cost if these leaked in: `.env` is a secret, `.venv` is ~200 MB of a Windows virtualenv
+# that cannot run in a Linux image, `data` is the development database plus its WAL sidecars.
+
+# --- secrets and local state -----------------------------------------------------
+.env
+.env.*
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# --- environments and caches -----------------------------------------------------
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+
+# --- repository scaffolding that has no business in a runtime image --------------
+.git/
+.gitignore
+.github/
+bitbucket-pipelines.yml
+.vscode/
+.claude/
+docs/
+tools/
+tests/
+Dockerfile
+.dockerignore
+README.md
+requirements-dev.txt
