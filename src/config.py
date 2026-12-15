@@ -19,7 +19,11 @@ ROOM_GRACE_SECONDS = 90      # F4: how long a room with NO connected player is l
 JWT_SECRET = os.environ.get("GUESSBNB_SECRET", "dev-secret-not-for-production-change-this")
 JWT_TTL_SECONDS = 60 * 60 * 12   # a session lasts half a day, then /api/login again.
 PBKDF2_ITERATIONS = 240_000      # ~100 ms per login on one core; the brute-force cost that is free.
-USERNAME_MAX = 24                # the wire's display_name limit, reused so one name is one length.
+USERNAME_MAX = 24                # One name, one length. `game/protocol.py` puts it on the wire,
+                                 # `api/rest.py` on the account, and index.html declares it as the
+                                 # inputs' maxlength — which tests/test_client_limits.py keeps honest,
+                                 # because a form that stops at 24 while the API allows 32 truncates
+                                 # what a player typed with no message at all.
 PASSWORD_MIN = 8
 ROOM_SWEEP_SECONDS = 5       # F4: how often the supervisor looks. Picked. Costs one pass over the
                              # room registry every five seconds and decides how late a reap lands

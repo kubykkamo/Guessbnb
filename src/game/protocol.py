@@ -16,7 +16,7 @@ from typing import Annotated, Literal, Union
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from src.config import MAX_PLAYERS, ROOM_CODE_LENGTH, ROUNDS_RANGE
+from src.config import MAX_PLAYERS, ROOM_CODE_LENGTH, ROUNDS_RANGE, USERNAME_MAX
 
 
 # --------------------------------------------------------------------------
@@ -24,13 +24,13 @@ from src.config import MAX_PLAYERS, ROOM_CODE_LENGTH, ROUNDS_RANGE
 # --------------------------------------------------------------------------
 
 class CreateRoomPayload(BaseModel):
-    display_name: str = Field(..., min_length=1, max_length=24, description="Shown in the lobby; picked limit, the roadmap gives none")
+    display_name: str = Field(..., min_length=1, max_length=USERNAME_MAX, description="Shown in the lobby; the limit is config.USERNAME_MAX, the roadmap gives none")
     token: str | None = Field(None, max_length=2048, description="Our own HS256 JWT from /api/login; absent means guest")
 
 
 class JoinRoomPayload(BaseModel):
     code: str = Field(..., min_length=ROOM_CODE_LENGTH, max_length=ROOM_CODE_LENGTH, description="Room code from CODE_ALPHABET")
-    display_name: str = Field(..., min_length=1, max_length=24, description="Shown in the lobby; picked limit")
+    display_name: str = Field(..., min_length=1, max_length=USERNAME_MAX, description="Shown in the lobby; same limit as create_room")
     token: str | None = Field(None, max_length=2048, description="Auth0 token; absent means guest")
 
 
@@ -100,7 +100,7 @@ class TokenRefreshPayload(BaseModel):
 class YouPayload(BaseModel):
     player_id: str = Field(..., min_length=1, max_length=36, description="Your seat id")
     role: Literal["host", "player"] = Field(..., description="host or player; picked vocabulary, the roadmap only names the field")
-    display_name: str = Field(..., min_length=1, max_length=24, description="What you showed as")
+    display_name: str = Field(..., min_length=1, max_length=USERNAME_MAX, description="What you showed as")
 
 
 class RoomJoinedPayload(BaseModel):
@@ -151,7 +151,7 @@ class GameFinishedPayload(BaseModel):
 class PlayerPayload(BaseModel):
     """player_joined / player_left / player_reconnected all carry the same thing, #L123."""
     player_id: str = Field(..., min_length=1, max_length=36, description="Who")
-    display_name: str = Field(..., min_length=1, max_length=24, description="As they showed themselves")
+    display_name: str = Field(..., min_length=1, max_length=USERNAME_MAX, description="As they showed themselves")
 
 
 class RoomClosedPayload(BaseModel):
