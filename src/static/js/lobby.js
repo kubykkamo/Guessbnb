@@ -8,6 +8,7 @@ export function initLobby(socket) {
   const seats = new Map();          // player_id -> {display_name, is_host, connected, score}
   let meId = null;
   let started = false;
+  let savedCity = null;              // the city the SERVER says this room has, not what the select shows
 
   $("copyCode").onclick = async () => {
     try {
@@ -27,6 +28,15 @@ export function initLobby(socket) {
   };
 
   $("start").onclick = () => {
+    // A room has no city until someone presses Save, and the dropdown hides that: its first option is a
+    // fallback kept so the lobby is never blank. Sending start_game anyway asks the server to draw on a
+    // NULL city, and it answers "Not enough listings in 'None' within (500, 20000): needed 5, got 0" —
+    // true, and no help to whoever pressed the button. Guests are left alone, because the server's
+    // NOT_HOST is the better sentence for them and it says nothing about a Save they cannot make.
+    if (savedCity === null && seats.get(meId)?.is_host) {
+      banner("Save the room settings first — pick a city and press Save.");
+      return;
+    }
     started = true;                    // optimistic only: the server decides, and a refusal puts the
     $("start").disabled = true;         // button back through the error handler in room.js
     command("start_game", {});
@@ -95,6 +105,7 @@ export function initLobby(socket) {
 
     settings(settings) {
       if (!settings) return;
+      savedCity = settings.city || null;      // null here is the room saying "never saved"
       if (settings.city) $("city").value = settings.city;
       if (settings.rounds) $("rounds").value = settings.rounds;
     },

@@ -31,6 +31,10 @@ body {
   -webkit-text-size-adjust: 100%;
 }
 
+p{
+  margin: 0px;
+}
+
 /* Wide enough for the round's two columns — a 3:2 photo beside a readable guess card — without the
    text lines running 90 characters long. Below 900px everything below collapses to one column. */
 .shell { max-width: 1180px; margin: 0 auto; padding: 16px 16px 48px; }
@@ -44,7 +48,7 @@ body {
    removed it. One declaration, the one the comment describes. */
 .split { display: grid; gap: var(--gap); align-items: start; }
 @media (min-width: 900px) {
-  .split { grid-template-columns: minmax(0, 1.35fr) minmax(340px, 1fr); }
+  .split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 }
 
 /* The header that follows you around a room: code, round, and who you are. Small enough to live on
@@ -65,10 +69,12 @@ body {
   padding: 16px; margin-bottom: var(--gap);
 }
 
+
 .card > summary { cursor: pointer; color: var(--muted); }
 .stack > * + * { margin-top: var(--gap); }   /* align-items went: it does nothing on children of a block */
 .row { display: flex; gap: 10px; flex-wrap: wrap; justify-content: space-between; }
 h2 { font-size: 23px; margin: 0; }
+h3 {margin: 0}
 .lede { font-size: 19px; margin: 0; margin-top: 10px; }
 .muted { color: var(--muted); font-size: 14px; }
 .hint { color: var(--muted); font-size: 13px; }
@@ -84,7 +90,7 @@ h2 { font-size: 23px; margin: 0; }
 .btn.alt { background: color-mix(in srgb, var(--brand) 62%, var(--card)); border-color: transparent;
            color: #fff; font-weight: 600; }
 .btn.tiny { padding: 3px 8px; font-size: 12px; }
-.btn.wide { display: block; width: 100%; }
+.btn.wide { display: block; width: 100%; margin-bottom: 10px; }
 
 .field { display: block; }
 .field > span { display: block; font-size: 13px; color: var(--muted); margin-bottom: 5px; }
@@ -94,7 +100,7 @@ h2 { font-size: 23px; margin: 0; }
 }
 .tabular { font-variant-numeric: tabular-nums; }
 .remaining { font-size: 23px; }
-.seats { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.seats { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; margin-top: 8px; }
 .seat { display: flex; align-items: center; gap: 8px; }
 .seat.me strong::after { content: " ←"; color: var(--muted); }
 .chip {
