@@ -158,7 +158,12 @@ async def test_the_only_thing_that_leaves_about_a_listing_is_listingpublic(game)
 async def test_no_answer_and_no_guess_value_outside_its_own_reveal(game):
     """Keys are half of it: a price can ride out under a name the key walk has never heard of. So scan
     the encoded frame for the numbers themselves — every round's price and both guesses — refused
-    everywhere except the `round_ended` that reveals them.
+    everywhere except in the frame that reveals each one.
+
+    The exemption is read OFF the frame, not granted to an event type. Skipping every `round_ended`
+    wholesale was a hole a metre wide: `{"all_prices": [...]}` added to round 1's reveal would sail
+    through the key walk (no banned name) and through this walk (the frame was skipped), and the whole
+    remaining draw would be public after one round.
 
     Round 2's `round_started` is the interesting frame: it follows a reveal, so a room that echoed the
     listing it had just scored would still look clean in a one-round test.
@@ -167,10 +172,15 @@ async def test_no_answer_and_no_guess_value_outside_its_own_reveal(game):
     sent, _unmapped = outbound(app, room, events)
     secrets = [json.dumps(value) for value in PRICES + GUESSES]
 
-    for kind, _payload, encoded in sent:
+    for kind, payload, encoded in sent:
+        revealed = set()
         if kind == "round_ended":
-            continue
+            # This round's answer, and the guesses this round's own rows publish. Nothing else.
+            revealed = {json.dumps(payload["actual_price"])}
+            revealed |= {json.dumps(r["guess"]) for r in payload["results"] if r["guess"] is not None}
         for secret in secrets:
+            if secret in revealed:
+                continue
             assert secret not in encoded, f"{secret} leaked in {kind}: {encoded}"
 
 

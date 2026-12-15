@@ -126,7 +126,7 @@ def assert_no_price_leak(snapshot: dict, _path: str = "", *, top_level_only=()) 
     whitelist of shape — which is why `test_no_price_leak.py` also pins
     `set(payload["listing"]) == set(ListingPublic.model_fields)`.
     """
-    banned = {"price", "draw", "listing", "listings", "answer", "correct"}
+    banned = {"price", "prices", "all_prices", "draw", "listing", "listings", "answer", "correct"}
     if top_level_only:
         # Exempt at THIS level and then consume the exemption, so it cannot travel down with the
         # recursion. Keyed on the argument rather than on `_path` being empty because callers pass a
