@@ -524,7 +524,7 @@ Read the line, then read this. Line numbers are of THIS file, as of this section
   `docker exec … python scripts/seed.py`, the demo photo is served at 200, **a real WebSocket handshake
   completes** — which is `uvicorn[standard]` earning its keep — `id` inside says `uid=1000(guessbnb)`, and
   `docker stop` gives exit code 0.
-- **`README.md`** — install, seed, run, test, Docker, the two deviations, and the known gaps below.
+- **`README.md`** — install, seed, run, test, Docker, the differences from the brief, and the limitations.
 - **`scripts/seed.py`** — 12 synthetic listings per city. A cloned repository had no `data/`, so the app
   booted against an empty database and every game refused with `NOT_ENOUGH_LISTINGS`; the suite noticed
   only by skipping (`133 passed, 8 skipped` unseeded, `141 passed` seeded — the eight skip for a reason
@@ -548,4 +548,4 @@ Read the line, then read this. Line numbers are of THIS file, as of this section
 `SIGTERM` does not broadcast `room_closed{server_shutdown}` (the event exists, nothing sends it — #L232's
 unfinished bullet); `GUESSBNB_SECRET` is not required at startup; `resume` accepts a seat id without
 checking anything else against it, and `ResumePayload.token` is never compared; `/api/login` has no rate
-limiting. Each is also in README under *Known gaps*, because that is where a reader will be standing.
+limiting. Each is also in README under *Limitations*, because that is where a reader will be standing.

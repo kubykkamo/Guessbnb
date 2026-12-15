@@ -183,7 +183,7 @@ export async function signIn(path, body, fetchImpl = fetch) {
 // bearer value: whoever holds it can sit in that seat. `ResumePayload.token` exists and is NOT compared
 // against the seat, so there is no second factor to hold. Said here rather than left as a ticket id
 // because it is the one security property of the client that a reader cannot check from the code they
-// are looking at — the matching note is in README under "Known gaps".
+// are looking at — the matching note is in README under "Limitations".
 
 const YOU_KEY = "guessbnb.you";
 

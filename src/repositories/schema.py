@@ -17,7 +17,7 @@ and carries that DEFAULT. Nothing speaks against it, the model and the scraper b
 give `country` always.
 
 Everything else (renaming, type, CHECK) cannot be done this way - delete
-data/guessbnb.db and run the scraper again, README "Reset completely from everything".
+data/guessbnb.db and run the scraper again; README's command table has the delete-and-reseed line.
 """
 
 SCHEMA = """

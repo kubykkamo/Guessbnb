@@ -1,167 +1,141 @@
 # Guessbnb
 
-A multiplayer guessing game: the server shows a real-looking listing — photos, neighbourhood, a map pin —
-and hides its price. Everyone submits a price, the closest wins, and the round closes when every
-connected player has guessed or the timer runs out. Rooms are joined by a six-character code, a game is
-3–10 rounds, and finished games are written to a global scoreboard.
+A multiplayer price-guessing game. The server shows a listing — photos, neighbourhood, map pin — and withholds its price. Players submit a price, the closest wins. A round ends when every connected player has guessed or the timer expires. Rooms are joined with a six-character code, a game is 3–10 rounds, and finished games are written to a global scoreboard.
 
-FastAPI on the back, one WebSocket per player, vanilla ES modules and [Leaflet](https://leafletjs.com/)
-on the front, SQLite for storage. The server is the only clock: no client decides when a round ends.
+FastAPI and one WebSocket per player on the back; vanilla ES modules and [Leaflet](https://leafletjs.com/) on the front; SQLite for storage. Round timing is decided by the server, never by a client.
 
 ```
                     one browser tab ──┐
-                                      ├─ /ws ── RoomActor (one per room, own queue, own timer)
+                                      ├─ /ws ── RoomActor (one per room: own queue, own timer)
                     another tab ──────┘            │
-                                                   ├─ Room         pure state machine, no I/O
-                                                   ├─ Bus          fan-out to the right sockets
-                                                   └─ SQLite       draw at start, results at the end
+                                                   ├─ Room       state machine, no I/O
+                                                   ├─ Bus        fan-out to the room's sockets
+                                                   └─ SQLite     draw at game start, results at game end
 ```
 
----
+## Requirements
 
-## Getting it running
+Python 3.11. No build step and no Node.js: the client is served exactly as written. Node is used by CI only, to syntax-check the client files.
 
-Python **3.11**. Everything below is from the repository root.
+## Setup
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate          # Windows
-source .venv/bin/activate       # macOS / Linux
+.venv\Scripts\activate                # Windows
+source .venv/bin/activate             # macOS / Linux
 
-pip install -r requirements-dev.txt    # the app plus pytest — do this unless you only want to serve
-python scripts/seed.py                 # give the database something to play with  <-- required
+pip install -r requirements-dev.txt   # the app plus pytest; requirements.txt alone is enough to serve
+python scripts/seed.py                # populate the database
+```
+
+`scripts/seed.py` writes 12 listings per city — Prague, Berlin, London, New York — each with three pictures, into `data/guessbnb.db`. The directory is gitignored and the app creates an empty database on first start, so without seeding the app still runs, `/api/cities` returns `[]`, and `start_game` answers `NOT_ENOUGH_LISTINGS`. Options: `--per-city N`, `--db PATH`, `--force`, `--wipe-demo`; `--help` for the rest.
+
+The seeded rows are synthetic: hand-written listings for real neighbourhoods, prices jittered inside the price band, coordinates offset by about 100 m, pictures cycling through four SVGs in `src/static/demo/`. The dataset they stand in for is described under *Third-party code*.
+
+## Run
+
+```bash
 python -m uvicorn src.api.main:app --port 8000
 ```
 
-Open **<http://127.0.0.1:8000/>**. "Play solo" is the fastest look at a full game; two tabs in one
-browser, joining by the room code, shows the multiplayer parts (a seat appears, a guess moves the
-counter, one player leaving does not freeze the round).
+Then open **<http://127.0.0.1:8000/>**. **Play solo** runs a whole game against the server's own seat. Two tabs in one browser, the second joining by room code, exercise the multiplayer paths: a seat appears, a guess moves the counter, one player leaving does not freeze the round.
 
-**Seed before you play.** A fresh clone has no `data/` directory — it is gitignored — and the app's own
-bootstrap creates an *empty* database. Everything starts without complaint, `/api/cities` answers `[]`,
-and `start_game` refuses with `NOT_ENOUGH_LISTINGS`. `scripts/seed.py` writes 12 synthetic listings per
-city into Prague, Berlin, London and New York, three pictures each. `--help` covers `--per-city`,
-`--force` and `--wipe-demo`.
+Rooms live in process memory, so `--reload` discards every open room on each file save; its deadline goes with the room and the round stops mid-play.
 
-**Do not run with `--reload`.** `--reload` tears down the process on every saved file, and rooms live in
-RAM — so every save cancels every deadline in every room mid-round. It is the first thing to try and the
-one thing that makes the game look broken when it is not.
-
-| Command | What it does |
+| Command | Effect |
 |---|---|
 | `python -m uvicorn src.api.main:app --port 8000` | serve the app and the client |
 | `python -m pytest -q` | the whole test suite |
-| `python scripts/play_demo.py --players 2 --rounds 3` | drive a real game against a running server, printing every frame each seat receives |
-| `python scripts/seed.py --wipe-demo` | remove the seeded rows again |
+| `python scripts/play_demo.py --players 2 --rounds 3` | play a real game against a running server, printing every frame each seat receives |
+| `python scripts/seed.py --wipe-demo` | remove the seeded rows |
+| `rm -rf data/ && python scripts/seed.py` | start over from an empty database |
 
-### Tests
+The schema is `CREATE TABLE IF NOT EXISTS` (`src/repositories/schema.py`): a new column does not reach an existing database, so the file is deleted rather than migrated.
 
-`python -m pytest -q` → **141 passed** on a seeded checkout. Two fixtures reach the server and they are
-not interchangeable: `client` runs the app in-process (one socket, but the test can poke `app.state`),
-`live` starts a real uvicorn in a subprocess on a free port (two sockets, so fan-out is genuinely
-observable). `live` is why eight tests need a database with listings in it — on an unseeded clone those
-eight **skip with a named reason** instead of failing, and the run reads `133 passed, 8 skipped`. Either
-number is a pass; the difference is only whether eight of them had anything to draw.
+## Tests
 
-### Docker
+```bash
+python -m pytest -q
+```
+
+| Checkout | Result |
+|---|---|
+| Seeded | **144 passed** |
+| Fresh clone, unseeded | **136 passed, 8 skipped** |
+
+The eight skips are in `tests/test_game_flow.py`: those tests draw three listings from one city, and an empty database cannot supply them, so each skips with the server's own `NOT_ENOUGH_LISTINGS` message.
+
+Two fixtures reach the server and they are not interchangeable. `client` runs the app in-process — one socket, but a test can read and set `app.state`. `live` starts a real uvicorn in a subprocess on a free port — two sockets, so fan-out is directly observable, and there is no in-process door to poke.
+
+## Docker
 
 ```bash
 docker build -t guessbnb .
 docker run --rm --name guessbnb -p 8000:8000 -v guessbnb-data:/app/data guessbnb
-docker exec guessbnb python scripts/seed.py     # the volume starts empty, exactly like a fresh clone
+docker exec guessbnb python scripts/seed.py     # a fresh volume is empty, like a fresh clone
 ```
 
-Then open **<http://127.0.0.1:8000/>** — the same game, served from the container. Set
-`-e GUESSBNB_SECRET=...` for anything that is not a local demo.
+Then open **<http://127.0.0.1:8000/>**. For anything beyond a local run, pass `-e GUESSBNB_SECRET=...`.
 
-One container, `--workers 1` written into the image rather than left to whoever runs it: `app.state.rooms`
-is an ordinary dict in this process, so a second worker means a second registry and a player is told
-`NO_ROOM` for a room that exists on the other one. `data/` and `.env` are excluded from the image by
-`.dockerignore`, so the database arrives as a volume and the secret as an environment variable.
+- The image's `CMD` fixes `--workers 1`. `app.state.rooms` is a dict inside one process, so a second worker is a second registry: a player who created a room on one is told `NO_ROOM` by the other. Running more than one process needs room state shared between them, which this application does not do.
+- `data/` and `.env` are excluded by `.dockerignore`; the database arrives as a volume and the secret as an environment variable.
+- Use a named volume. The container runs as uid 1000, and a bind mount's permissions depend on the engine — Docker Desktop for Windows creates a missing host directory writable, a root-run Linux daemon creates it root-owned. A named volume is initialised from the image's own `/app/data`, ownership included.
+- `docker stop` sends SIGTERM to uvicorn as PID 1 and exits 0; see *Limitations* for what it does not send.
 
-**Why a named volume.** The image runs as an unprivileged user (`uid 1000`), and a bind mount
-(`-v "$PWD/data:/app/data"`) puts the host filesystem's permissions between that user and its own
-database. Here it worked — Docker Desktop for Windows created the missing `data/` writable and a
-registration landed in it — but a Linux engine runs the daemon as root and would create that directory
-root-owned, which uid 1000 cannot write into. A named volume is initialised from the image's own
-`/app/data`, ownership included, so the command above does not depend on which engine is underneath.
-Checked: a container seeded through `guessbnb-data` was removed, and a fresh one on the same volume still
-found its database.
+## Configuration
 
-### Configuration
-
-| Variable | Default | Notes |
+| Variable | Default | Effect |
 |---|---|---|
-| `GUESSBNB_SECRET` | a hardcoded dev string | HS256 signing key. Anything beyond a throwaway local run should set it — with the fallback in place, anyone who can read `src/config.py` can mint a token for any account on that host. A missing value is currently a warning-by-comment, not a startup error; see *Known gaps*. |
+| `GUESSBNB_SECRET` | a string literal in `src/config.py` | HS256 signing key. While the fallback is in use, anyone who can read `src/config.py` can mint a token for any account on that host. The value is not required at startup. |
 
-Game rules live in one file: `src/config.py` — code length and alphabet, round and reveal seconds, the
-price band, max players, the room's grace window. Changing a rule means changing one constant.
+Game rules are constants in `src/config.py`:
 
-Reset completely from everything: `rm -rf data/ && python scripts/seed.py`. The schema is
-`CREATE TABLE IF NOT EXISTS` (`src/repositories/schema.py`), so an added column does not reach an
-existing database — delete the file rather than migrating by hand.
+| Constant | Value | |
+|---|---|---|
+| `ROOM_CODE_LENGTH` | 6 | alphabet excludes look-alike characters |
+| `ROUNDS_RANGE` | 3–10 | default 5 |
+| `MAX_PLAYERS` | 10 | connected players, not seats ever held |
+| `ROUND_SECONDS` | 30 | guessing time per round |
+| `REVEAL_SECONDS` | 8 | results before the next round opens |
+| `PRICE_BAND` | 500–20 000 CZK | listings are drawn from inside it |
+| `ROOM_GRACE_SECONDS` | 90 | a room with no connected player is reaped after this |
 
----
-
-## How it is put together
+## Layout
 
 | Path | Responsibility |
 |---|---|
-| `src/game/state.py` | `Room` — the state machine. Commands in, events out. Never touches a socket, the database or a real clock, which is why it is testable without a server. |
-| `src/game/room.py` | `RoomActor` (one queue, one task, one deadline handle per room) and `RoomSupervisor` (reaps rooms nobody is connected to). |
-| `src/game/protocol.py` | Every inbound command and outbound event, as pydantic models. The wire is defined here and nowhere else. |
-| `src/api/ws.py` | `/ws`. Which socket a frame arrived on, which sockets the answer belongs to, and the outbound snapshot. No game logic. |
-| `src/api/auth.py` | PBKDF2 verifiers and our own HS256 tokens. No external provider. |
-| `src/game/scoring.py` | The points formula, and the deviation from the brief it encodes. |
-| `src/repositories/` | Raw `aiosqlite` SQL, one module per table, no ORM. |
-| `src/static/js/` | `ws.js` reads the wire, `ui.js`/`screens.js`/`lobby.js`/`guess.js` render, `room.js` is the only file that decides what is visible. |
-| `docs/` | The assignment brief, the diagrams, and `backend_roadmap.md` — the design record, including what was cut and why. |
+| `src/game/state.py` | `Room`: commands in, events out. No socket, database or clock access, so it is testable without a server. |
+| `src/game/room.py` | `RoomActor` — one queue, one task, one deadline handle per room — and `RoomSupervisor`, which reaps rooms nobody is connected to. |
+| `src/game/protocol.py` | Every inbound command and outbound event as pydantic models. The wire format is defined here. |
+| `src/api/ws.py` | `/ws`: which socket a frame arrived on, which sockets the answer belongs to, and the outbound snapshot. No game logic. |
+| `src/api/rest.py` | `/api/register`, `/api/login`, `/api/leaderboard`. |
+| `src/api/auth.py` | PBKDF2 hashing and HS256 tokens, issued and verified in this repository. |
+| `src/game/scoring.py` | The points formula. |
+| `src/repositories/` | `aiosqlite` SQL, one module per table, no ORM. |
+| `src/static/js/` | `ws.js` reads the wire; `ui.js`, `screens.js`, `lobby.js`, `guess.js` render; `room.js` decides what is visible. |
+| `docs/` | The assignment brief, the diagrams, and `backend_roadmap.md`, which records the design decisions and their line-level consequences. |
 
-A round is drawn once when the game starts (one SQL statement for the whole game, including photos) and
-`ListingPublic` is the only shape a listing ever takes on the wire — it has no `price` field, so a price
-leak has to be written rather than forgotten. Coordinates are rounded to three decimals (~110 m) in the
-same place, and the map's zoom is capped, because a precise pin is a price hint.
+Two invariants carry the game's fairness:
 
----
+- A round is drawn once at game start, in a single SQL statement including its photos. `ListingPublic` is the only shape a listing takes on the wire and it has no `price` field. Coordinates are rounded to three decimals (≈110 m) at the same point, and map zoom is capped, because a precise pin is a price hint.
+- `loop.call_at` in `RoomActor` is the only source of `DeadlineReached`. A deadline carries the round it belongs to and `Room` discards a stale one, so a round advanced early cannot pay out twice.
 
-## Two deliberate deviations from the brief
+## Differences from the brief
 
-Both are argued at length in `docs/backend_roadmap.md` rather than hidden here.
+Both are recorded with their reasoning in `docs/backend_roadmap.md`, whose final section also lists the lines of that document the finished application contradicts.
 
-1. **Scoring.** The brief's formula makes the dominant strategy "always guess the minimum", because the
-   error is bounded below by 100 %. The shipped curve is `round(100 * exp(-2.3 * |guess - real| / real))`.
-   `tests/test_scoring.py` documents what the replacement does *and* does not fix: it underflows to 0
-   past roughly a 230 % error, and a 1 CZK guess still beats a guess that is four times too high.
-2. **Accounts.** The brief names Auth0. There is no external provider: registration and login are ours,
-   PBKDF2 for the verifier, HS256 for the token, `alg` pinned and `exp` required on decode. What was
-   kept is the boundary the brief actually cares about — a JWT arrives, it maps to a user row, no
-   password is stored in SQLite.
+1. **Scoring.** The brief specifies a formula whose error term is bounded below by 100 %. The implementation uses `round(100 * exp(-2.3 * |guess - real| / real))`. It returns 100 for an exact guess and reaches 0 past roughly a 230 % error; `tests/test_scoring.py` states the curve's behaviour at the edges, including that a 1 CZK guess outscores a guess four times the true price.
+2. **Accounts.** The brief names Auth0. The implementation has no external provider: registration and login are in `src/api/rest.py`, PBKDF2 hashes the password, and a self-issued HS256 JWT carries the subject. `alg` is pinned and `exp` required on decode; no password is stored.
 
-## Known gaps
+## Limitations
 
-Named here because a reader will find them otherwise.
-
-- **No `SIGTERM` handler yet.** `docker stop` shuts the process down cleanly (the supervisor and every
-  room task are stopped in the lifespan shutdown), but it does not broadcast `room_closed` with a
-  `server_shutdown` reason to players still connected. The event exists in `protocol.py`; nothing sends
-  it. Roadmap #L232's unfinished bullet.
-- **`GUESSBNB_SECRET` is not enforced at startup.** See the table above.
-- **`resume` reattaches a seat from its id alone.** The id is a `uuid4` the client keeps, not a
-  credential — `ResumePayload.token` is accepted and never compared to the seat. The file says so at
-  the point where it would matter.
-- **No rate limiting on `/api/login`.** The only brute-force cost is the key derivation itself, plus a
-  dummy hash so a wrong username costs what a wrong password costs.
-- **Map tiles come from OpenStreetMap's public server**, which its usage policy rules out for real
-  traffic. Fine for development; `src/static/js/screens.js` explains what to swap and where.
+- SIGTERM runs the lifespan shutdown and exits 0, but does not send `room_closed` to connected players; clients fall back to their generic close handler. The event type exists in `protocol.py` and nothing emits it.
+- `resume` reattaches a seat from its id alone. The id is a uuid4 the client keeps; `ResumePayload.token` is parsed and never compared against the seat.
+- `/api/login` has no rate limiting. The per-attempt cost is one PBKDF2 derivation, and an unknown username costs the same as a wrong password because a dummy hash is verified in its place.
+- Map tiles come from OpenStreetMap's public tile server, whose usage policy excludes production and heavy traffic. `src/static/js/screens.js` names the alternatives and where to set them.
 
 ## Third-party code
 
-Leaflet 1.9.4 is vendored in `src/static/js/` (no CDN, no build step) under the BSD-2-Clause licence,
-whose unmodified text is kept beside it at `src/static/js/leaflet-LICENSE`. Its control images are under
-`src/static/css/images/`, positioned there because `leaflet.css` references them relative to itself.
-Map tiles and attribution are OpenStreetMap contributors.
+Leaflet 1.9.4 is vendored in `src/static/js/` under the BSD-2-Clause licence, whose unmodified text is at `src/static/js/leaflet-LICENSE`. Its control images are in `src/static/css/images/`, the location `leaflet.css` expects relative to itself. Map tiles and their attribution are OpenStreetMap contributors.
 
-The listing photos a *seeded* database serves are four hand-drawn SVGs in `src/static/demo/`. The real
-dataset those rows stand in for — 2,000 listings, ~12,800 photos — was built by an ETL script kept
-outside this repository, uploading to an R2 bucket; `photos.image_url` in the development database points
-at that bucket, and nothing in the image or the test suite depends on it.
+The pictures a seeded database serves are four hand-drawn SVGs in `src/static/demo/`, so the gallery works with no network access. The development database's 2,000 listings and ~12,800 photos came from an ETL script kept outside this repository, which uploaded to an R2 bucket; `photos.image_url` in that database points at the bucket. Neither the image nor the test suite depends on it.
