@@ -102,7 +102,11 @@ export function showMap() {
     // pure SVG, so there is no asset path to get wrong.
     pin = L.circleMarker(at, { radius: 9, color: "#ff6b4a", weight: 2, fillOpacity: 0.55 }).addTo(map);
   }
-  pin.bindPopup(listing.neighbourhood || listing.name || "this listing");
+  // Leaflet writes STRING popup content with `innerHTML`, and this text comes out of the database, so
+  // it goes in as an element and `textContent` does the escaping. The one HTML sink in this client.
+  const label = document.createElement("div");
+  label.textContent = listing.neighbourhood || listing.name || "this listing";
+  pin.bindPopup(label);
 
   map.invalidateSize();
 }
