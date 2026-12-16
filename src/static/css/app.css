@@ -1,6 +1,7 @@
 /* Mobile-first, because the wireframes are "Desktop+Phone" and the phone is the harder one. No
    framework and no build step: this file is served as it is written, which is what "čistě na
-   Vanilla JS" (Guessbnb.docx) implies for CSS too. Leaflet's own stylesheet is loaded separately and
+   Vanilla JS" - vanilla JS and nothing else, in the assignment brief's words - implies for CSS too.
+   Leaflet's own stylesheet is loaded separately and
    BEFORE this one, so the overrides at the bottom of this file win. */
 
 :root {

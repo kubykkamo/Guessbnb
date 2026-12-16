@@ -30,7 +30,7 @@ python scripts/seed.py                # populate the database
 
 `scripts/seed.py` writes 12 listings per city — Prague, Berlin, London, New York — each with three pictures, into `data/guessbnb.db`. The directory is gitignored and the app creates an empty database on first start, so without seeding the app still runs, `/api/cities` returns `[]`, and `start_game` answers `NOT_ENOUGH_LISTINGS`. Options: `--per-city N`, `--db PATH`, `--force`, `--wipe-demo`; `--help` for the rest.
 
-The seeded rows are synthetic: hand-written listings for real neighbourhoods, prices jittered inside the price band, coordinates offset by about 100 m, pictures cycling through four SVGs in `src/static/demo/`. The dataset they stand in for is described under *Third-party code*.
+The seeded rows are synthetic: hand-written listings for real neighbourhoods, prices jittered inside the price band, coordinates offset by about 100 m, pictures cycling through four SVGs in `src/static/demo/`. The dataset they stand in for is described under *Where the data comes from*.
 
 ## Run
 
@@ -113,16 +113,38 @@ Game rules are constants in `src/config.py`:
 | `src/game/scoring.py` | The points formula. |
 | `src/repositories/` | `aiosqlite` SQL, one module per table, no ORM. |
 | `src/static/js/` | `ws.js` reads the wire; `ui.js`, `screens.js`, `lobby.js`, `guess.js` render; `room.js` decides what is visible. |
-| `docs/` | The assignment brief, the diagrams, and `backend_roadmap.md`, which records the design decisions and their line-level consequences. |
+| `etl/` | `scraper.py` — the pipeline that built the dataset — and its documentation. Nothing under `src/` imports it, and it is not in the Docker image. |
+| `docs/` | The six diagrams, and `backend_roadmap.md`, which records the design decisions and their line-level consequences. The assignment brief itself is course material and not published; *What the assignment asked for* summarises it. |
 
 Two invariants carry the game's fairness:
 
 - A round is drawn once at game start, in a single SQL statement including its photos. `ListingPublic` is the only shape a listing takes on the wire and it has no `price` field. Coordinates are rounded to three decimals (≈110 m) at the same point, and map zoom is capped, because a precise pin is a price hint.
 - `loop.call_at` in `RoomActor` is the only source of `DeadlineReached`. A deadline carries the round it belongs to and `Room` discards a stale one, so a round advanced early cannot pay out twice.
 
+## What the assignment asked for
+
+The brief itself is course material, so it is not published here. These are the parts of it that shaped the code — a design is only legible against the constraints it was handed, and the reasoning behind every one of these decisions is dated and argued in `docs/backend_roadmap.md`.
+
+**Functional.** Guests and accounts alike may start a single- or multiplayer game; a guest may log in or register; anyone may open the global leaderboard. In the lobby the host copies a room code to share, everyone else joins by typing it, the host picks the city and the number of rounds, a guest chooses a temporary display name, a player may leave, the host may close the room, and the host starts the game — which locks the lobby and opens round one. A round draws a listing matching the filter and shows the whole room its photos and attributes; players submit a price; the round ends and scores **when every player has guessed or the timer expires**; the outcome — real price, opponents' guesses, points for accuracy — goes to everyone and the running totals update. An unexpected disconnect must not freeze the game for the others. After the last round everyone sees the final standings, logged-in players' results are written and their cumulative score re-ranked, and the host may play again, which moves room and players back to the lobby. An ETL script for importing and refreshing the datasets is itself a deliverable.
+
+**Non-functional.** Synchronisation asynchronous and real-time over WebSockets, minimal latency. **No user passwords stored locally**, and access to protected endpoints authorised exclusively by JWT. Python with FastAPI on the back, vanilla JS with Leaflet on the front. SQLite with asynchronous access (`aiosqlite`, WAL) so the event loop is never blocked. Thousands of photographs kept off the application server and out of the database, distributed from S3-compatible object storage. Fully containerised with Docker. Responsive, fully playable on a touchscreen phone.
+
+**Roles.** *Guest* — anonymous, a temporary name, results thrown away on leaving. *User* — authenticated, scores persisted, ranked globally. *Host* — a temporary per-room role held by either, entitled to set the parameters, start, close and restart. That list is closed: transferring the host role is not in it, which is why this application has no host transfer.
+
+What those sentences bought, specifically:
+
+| the sentence | what it became |
+|---|---|
+| round ends when all have guessed **or** the timer expires | one authoritative clock: `loop.call_at` in `RoomActor` is the only source of a deadline, and both round events carry it on the wire so no client counts its own |
+| a disconnect must not freeze the game | `_waiting()` counts connected players only, so a ghost seat never blocks a round; it stays in the roster and scores 0 for the rounds it misses |
+| no local passwords, JWT exclusively | the identity boundary in `src/api/auth.py`, which survived the later replacement of the provider untouched — only the external tenant went away |
+| photographs served from object storage | `photos.image_url` is only ever forwarded. The application reads, resizes and stores no image |
+| Docker is mandatory | `--workers 1`, and with it the honest ceiling of this design: room state is a dict inside one process (see *Docker*) |
+| nothing about rate limits, Origin checks, host transfer or replaying missed events | none of them built. *Scope cuts* in `docs/backend_roadmap.md` is the record of exactly that argument |
+
 ## Differences from the brief
 
-Both are recorded with their reasoning in `docs/backend_roadmap.md`, whose final section also lists the lines of that document the finished application contradicts.
+Both are recorded with their reasoning in `docs/backend_roadmap.md`, whose final section also lists the lines of the brief the finished application contradicts.
 
 1. **Scoring.** The brief specifies a formula whose error term is bounded below by 100 %. The implementation uses `round(100 * exp(-2.3 * |guess - real| / real))`. It returns 100 for an exact guess and reaches 0 past roughly a 230 % error; `tests/test_scoring.py` states the curve's behaviour at the edges, including that a 1 CZK guess outscores a guess four times the true price.
 2. **Accounts.** The brief names Auth0. The implementation has no external provider: registration and login are in `src/api/rest.py`, PBKDF2 hashes the password, and a self-issued HS256 JWT carries the subject. `alg` is pinned and `exp` required on decode; no password is stored.
@@ -134,8 +156,22 @@ Both are recorded with their reasoning in `docs/backend_roadmap.md`, whose final
 - `/api/login` has no rate limiting. The per-attempt cost is one PBKDF2 derivation, and an unknown username costs the same as a wrong password because a dummy hash is verified in its place.
 - Map tiles come from OpenStreetMap's public tile server, whose usage policy excludes production and heavy traffic. `src/static/js/screens.js` names the alternatives and where to set them.
 
+## Where the data comes from
+
+The game is played on real listings, and the dataset does not come with the repository.
+
+- `etl/scraper.py` is the pipeline that built it: read a third-party CSV of public listings, pull each listing's gallery off Airbnb, upload the pictures to a Cloudflare R2 bucket, write the `listings` and `photos` rows. It is here as the thing it is — one pass, random over the whole file, interruptible and resumable, with a dry run that touches neither database nor bucket — and [etl/scraper.md](etl/scraper.md) documents it end to end.
+- **Neither the CSV nor the bucket is included.** The listing rows are someone else's published data, the photographs belong to the hosts who took them, and reading listing pages that way is against Airbnb's terms of use. The CSV is also tens of megabytes, which git would hold forever. So the repository carries the pipeline and not the produce, and the last section of `etl/scraper.md` states the limits this was run under.
+- A checkout with no data still runs and still tests. `scripts/seed.py` writes synthetic listings — hand-written text for real neighbourhoods, prices jittered inside `PRICE_BAND`, coordinates offset by about 100 m, and four hand-drawn SVGs in `src/static/demo/` standing in for photographs. That is what CI seeds and what the suite runs against; neither the image nor the tests reach the network.
+
 ## Third-party code
 
 Leaflet 1.9.4 is vendored in `src/static/js/` under the BSD-2-Clause licence, whose unmodified text is at `src/static/js/leaflet-LICENSE`. Its control images are in `src/static/css/images/`, the location `leaflet.css` expects relative to itself. Map tiles and their attribution are OpenStreetMap contributors.
 
-The pictures a seeded database serves are four hand-drawn SVGs in `src/static/demo/`, so the gallery works with no network access. The development database's 2,000 listings and ~12,800 photos came from an ETL script kept outside this repository, which uploaded to an R2 bucket; `photos.image_url` in that database points at the bucket. Neither the image nor the test suite depends on it.
+The four hand-drawn SVGs in `src/static/demo/` are mine, under no licence but generous: they exist so that the gallery, the map and the whole test suite work with no network access. Everything said about the real dataset above applies to the photographs it holds, not to this repository.
+
+## Licence
+
+The code in this repository — `src/`, `etl/`, `scripts/`, `tests/` — is MIT, in [LICENSE](LICENSE). The four demo SVGs are MIT with it.
+
+Two things are deliberately not MIT, because you cannot licence what is not yours: the vendored Leaflet stays BSD-2-Clause with its text at `src/static/js/leaflet-LICENSE`, and the listing data and photographs described under *Where the data comes from* are not in this repository at all. A clone of this project therefore ships no dataset, and no permission granted here is a permission to redistribute anybody's listings.

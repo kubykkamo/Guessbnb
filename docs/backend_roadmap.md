@@ -2,7 +2,7 @@
 
 The journey from the current state (data layer + ETL only) to a running event-driven WebSocket backend. The phases are sequential, and each ends with something runnable and demonstrable. **Scope revised 2026-11-29 against `Guessbnb.docx` — see the *Scope cuts* section at the end of this file. Removals are annotated where they stand instead of being deleted, and nothing was inserted above that section, because this file is cited by line number from `src/game/protocol.py`, `src/api/ws.py` and the `#L` citations throughout the code.** **Revised again 2026-12-08 — the *Own login* section replaces Auth0 with accounts of our own making. Same discipline: every line it supersedes is annotated where it stands, and nothing was inserted above the sections that predate it.** **2026-12-15: read the FINAL section, *What has changed since these cards were written*, before quoting any line above it against the shipped tree — several statements here predate the finished app, and the file is deliberately not edited in place because line numbers are load-bearing.**
 
-Context: requirements in `Guessbnb.docx`, architecture in `Component.drawio` and `Sequential.drawio` (both diagrams have the raw Mermaid source embedded in the `mermaidData` attribute), alongside `UseCase.drawio` for roles and `Informational.drawio` for screens.
+Context: the requirements are the course brief, which is not published in this repository — README's *What the assignment asked for* summarises it, and every `Guessbnb.docx` citation below quotes the document as it was read while this file was being written. Architecture is in `Component.drawio` and `Sequential.drawio` (both diagrams have the raw Mermaid source embedded in the `mermaidData` attribute), alongside `UseCase.drawio` for roles and `Informational.drawio` for screens.
 
 ## Current State
 
@@ -275,7 +275,7 @@ In this order, after completing F6 entirely:
 
 ## Scope cuts — 2026-11-29
 
-Two dates set this: **7 Dec** for working code, **14–17 Dec** for being able to explain every line of it. The yardstick for what may go is `Guessbnb.docx`, because risk 2 above already declares it the authoritative document — not how hard each item feels. Anything the document does not name is fair game; anything it names stays, even when it is Docker.
+The yardstick for what may go is `Guessbnb.docx`, because risk 2 above already declares it the authoritative document — not how hard each item feels, and not what the calendar allowed. Anything the document does not name is fair game; anything it names stays, even when it is Docker.
 
 ### Cut — the assignment does not ask for any of it
 
@@ -297,7 +297,7 @@ Two dates set this: **7 Dec** for working code, **14–17 Dec** for being able t
 | Leaderboard + saving results | *"Každý hráč si může zobrazit globální žebříček"*, *"uloží výsledky … a přepočítá jejich umístění"* | one `GET` and one `SELECT … ORDER BY global_score`. *"přepočítá umístění"* is read as: the ordering is the ranking — no rank column, no re-ranking |
 | `restart_game` | *"Po ukončení hry má Host možnost spustit hru znovu (místnost i hráči budou přesunuti zpět do Lobby)"* | mandatory and, until today, unscheduled. Now F5's, as a real `Room` transition |
 | disconnect must not freeze the room | *"Systém detekuje nečekané odpojení hráče a zabrání zamrznutí hry pro ostatní"* | already true via `_waiting()`; F4's `PeerLeft` makes it official. This is the sentence both the host-transfer cut **and the reconnect cut** were measured against — it is the mandate they were mistaken for, and it is not cuttable |
-| photos from R2 | *"distribuována přes cloudové S3 kompatibilní úložiště (Cloudflare R2)"* | already satisfied by `scraper.py`'s `put_object` — `photos.image_url` is an R2 URL. The backend only forwards it; no new work in any phase |
+| photos from R2 | *"distribuována přes cloudové S3 kompatibilní úložiště (Cloudflare R2)"* | already satisfied by `etl/scraper.py`'s `put_object` — `photos.image_url` is an R2 URL. The backend only forwards it; no new work in any phase |
 
 ### Decisions still owed, each before the phase that needs it
 
