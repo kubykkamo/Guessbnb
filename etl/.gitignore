@@ -1,0 +1,14 @@
+# Inputs and outputs of the ETL, none of which belong in git.
+#
+# *.csv     the scraped listing dumps a run reads. Third-party data, tens of
+#           megabytes, and the one artifact this repository has no business
+#           redistributing — README's "Where the data comes from" is the whole
+#           story. A tracked CSV would also be permanent: git keeps every version
+#           of a file forever, not just the current one.
+# *.log     scratch from watching a long run
+# photos/   what SAVE_LOCAL = True writes beside the upload
+
+*.csv
+*.log
+photos/
+__pycache__/
